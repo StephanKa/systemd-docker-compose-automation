@@ -1,0 +1,36 @@
+[project]
+name = "systemd-docker-compose-automation"
+version = "0.1.0"
+description = "Generate systemd units and a borgmatic config for docker compose projects"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "black",
+    "mypy",
+    "pytest",
+    "ruff",
+]
+
+[tool.uv]
+package = false
+
+[tool.black]
+line-length = 180
+
+[tool.ruff]
+line-length = 180
+src = ["src", "test"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "PL"]
+ignore = ["PLR0912", "PLR0913", "PLR0915", "PLR0917", "PLR2004"]
+
+[tool.mypy]
+strict = true
+files = ["src", "test"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
