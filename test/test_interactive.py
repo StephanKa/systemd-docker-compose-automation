@@ -171,6 +171,64 @@ def test_units_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_p
     assert "Backup: none" in out
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_interactive_update(
+    cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], existing: bool
+) -> None:
+    project = make_project(tmp_path, "app")
+    units = tmp_path / "units"
+    units.mkdir()
+    if existing:
+        (units / "guided.target").write_text(cs.header("guided"))
+        (units / "guided-app.service").write_text(cs.header("guided"))
+    answers = [*base_answers(project, units), False, False]
+    if not existing:
+        answers.append(True)
+    seen = prompts(monkeypatch, [*answers, True])
+    cs.main(["--interactive", "--update"])
+    message = "Generate missing services and continue with this update?"
+    assert (message in seen) is not existing
+    if not existing:
+        assert seen[message]["default"] is False
+    assert seen["Continue with this setup?"]["default"] is False
+    assert "Operation: update" in capsys.readouterr().out
+    assert f"WorkingDirectory={project}" in (units / "guided-app.service").read_text()
+    assert fake_run.calls[-1] == ["/usr/bin/systemctl", "enable", "guided-app.service"]
+
+
+@pytest.mark.parametrize("answer", [False, None, KeyboardInterrupt(), EOFError()])
+def test_cancel_missing_services_update(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: object) -> None:
+    project = make_project(tmp_path, "app")
+    units = tmp_path / "units"
+    units.mkdir()
+    stale = units / "guided-old.service"
+    stale.write_text(cs.header("guided"))
+    prompts(monkeypatch, [*base_answers(project, units), False, False, answer])
+    with pytest.raises(SystemExit, match="Setup cancelled; no changes made"):
+        cs.main(["-i", "--update"])
+    assert list(units.iterdir()) == [stale]
+    assert fake_run.calls == []
+
+
+def test_cancel_final_update_confirmation(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = make_project(tmp_path, "app")
+    prompts(monkeypatch, [*base_answers(project, tmp_path), False, False, True, False])
+    with pytest.raises(SystemExit, match="Setup cancelled; no changes made"):
+        cs.main(["-i", "--update"])
+    assert not (tmp_path / "guided.target").exists()
+    assert fake_run.calls == []
+
+
+def test_interactive_update_generate_missing_skips_offer(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = make_project(tmp_path, "app")
+    seen = prompts(monkeypatch, [*base_answers(project, tmp_path), False, True, True])
+    cs.main(["-i", "--update", "--generate-missing"])
+    assert "Generate missing services and continue with this update?" not in seen
+    assert "Continue with this setup?" in seen
+    assert fake_run.calls == []
+    assert not (tmp_path / "guided.target").exists()
+
+
 def test_borgmatic_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     project = make_project(tmp_path, "app")
     units = tmp_path / "units"

@@ -19,8 +19,10 @@ For a target name `<target>` (default `myapps`):
 | `<target>-backup.timer` | optional schedule for the backup |
 | `/etc/borgmatic.d/<target>.yaml` | borgmatic config (with `--borg-repo`) |
 
-Files at generated unit paths are **overwritten on every run**, even if they
-were hand-written. Use a dedicated target name and preview before applying.
+Normal generation **overwrites files at generated unit paths**, even if they
+were hand-written. Update mode checks the target and selected project units
+and refuses files not marked as generated for that target.
+Use a dedicated target name and preview before applying.
 Stale units are disabled and removed only when marked as generated for the
 same target; unrelated hand-written units are not pruned. An existing
 borgmatic config without the script's generated marker is not overwritten.
@@ -133,6 +135,43 @@ leave scheduling disabled until initialization and a successful first backup.
 
 ## Usage examples
 
+### Updating generated services and backup configuration
+
+Use `--update` to regenerate the target, selected project services, and optional
+backup configuration. Supply the complete desired project list and backup
+options again; previous options are not loaded from generated files. Omitted
+projects and backup units are pruned as in normal generation. This does not
+pull container images or restart already-active project services.
+
+```bash
+# Unattended update of an existing setup.
+sudo python3 src/compose-systemd.py --update -t myapp \
+  --borg-repo /mnt/backup/borg --timer '*-*-* 03:00:00' \
+  /opt/jellyfin /opt/nextcloud
+
+# Guided update, with command-line values prefilled.
+sudo .venv/bin/python src/compose-systemd.py --interactive --update \
+  -t myapp /opt/jellyfin /opt/nextcloud
+```
+
+The update checks for the generated target and each selected project service
+in `--unit-dir` before making changes. If any are missing, interactive mode
+offers to generate them and still requires final setup confirmation.
+Non-interactive mode exits without changes and suggests running normal
+generation or adding `--generate-missing`. Use that flag to explicitly allow
+a first-time setup or newly added projects in unattended updates:
+
+```bash
+sudo python3 src/compose-systemd.py --update --generate-missing \
+  -t myapp /opt/jellyfin /opt/nextcloud
+```
+
+`--generate-missing` requires `--update` and never bypasses checks on existing
+target/project files. `--dry-run` works with either mode and applies the same
+checks without writing files or changing systemd state.
+
+### Generation examples
+
 Preview everything, change nothing:
 
 ```bash
@@ -221,6 +260,8 @@ systemctl list-timers 'myapp-*'
 | Option | Meaning |
 |---|---|
 | `-i, --interactive` | guided terminal setup with explanations and final confirmation; folders are optional in this mode |
+| `--update` | regenerate units and backup configuration after checking for a generated target and selected project services |
+| `--generate-missing` | explicitly allow missing target/project units to be generated during `--update`, without prompting |
 | `--project-dir` | prefill interactive scanning of immediate subdirectories for a selectable list of Compose projects; requires `--interactive` |
 | `FOLDER...` | project folders, each needs a compose file (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`) |
 | `-t, --target` | target name without `.target` (default `myapps`) |

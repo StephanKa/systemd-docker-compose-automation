@@ -226,6 +226,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("folders", nargs="*", metavar="FOLDER", help="project folders, absolute or relative to the current directory (each must contain a compose file)")
     ap.add_argument("-i", "--interactive", action="store_true", help="guide setup with interactive prompts (requires the interactive extra)")
+    ap.add_argument("--update", action="store_true", help="regenerate units and backup configuration after checking for existing generated project services")
+    ap.add_argument("--generate-missing", action="store_true", help="allow --update to generate missing target/project units without prompting")
     ap.add_argument("--project-dir", metavar="DIRECTORY", help="prefill the parent directory to scan for Compose projects (requires --interactive; immediate subdirectories only)")
     ap.add_argument("-t", "--target", default="myapps", help="target name, without .target (default: myapps)")
     ap.add_argument("--unit-dir", default="/etc/systemd/system", help="where to write units (default: /etc/systemd/system)")
@@ -372,6 +374,7 @@ def confirm_interactive_setup(args: argparse.Namespace) -> None:
     import questionary  # noqa: PLC0415 - optional dependency for interactive mode only
 
     print("\nSetup summary:")
+    print(f"Operation: {'update' if args.update else 'generate'}")
     print(f"Target: {args.target}.target\nProjects: {', '.join(args.folders)}\nUnit directory: {args.unit_dir}")
     print(f"Backup: {args.backup_cmd or ', '.join(args.borg_repo) or 'none'}\nSchedule: {args.timer or 'manual / none'}")
     if args.borg_repo:
@@ -388,9 +391,41 @@ def confirm_interactive_setup(args: argparse.Namespace) -> None:
         sys.exit("Setup cancelled; no changes made.")
 
 
+def check_update(args: argparse.Namespace, unit_dir: Path, names: Sequence[str]) -> None:
+    """Require generated units or explicit permission to create missing ones."""
+    paths = [unit_dir / f"{args.target}.target", *(unit_dir / f"{args.target}-{name}.service" for name in names)]
+    missing: list[str] = []
+    for path in paths:
+        try:
+            if not path.exists():
+                missing.append(path.name)
+                continue
+            first = path.read_text().splitlines()
+        except OSError as exc:
+            sys.exit(f"Cannot check generated unit {path}: {exc}")
+        if not first or not first[0].startswith(MARKER) or f"(target: {args.target})" not in first[0]:
+            sys.exit(f"{path} exists and was not generated for target {args.target} by this script; choose another --target or --unit-dir")
+    if not missing:
+        print(f"Existing generated services found for {args.target}; updating.")
+        return
+    message = f"Missing generated units for {args.target}: {', '.join(missing)}"
+    print(message)
+    if args.generate_missing:
+        return
+    if not args.interactive:
+        sys.exit("Generate services first by running without --update, or use --update --generate-missing to generate them now; no changes made.")
+
+    import questionary  # noqa: PLC0415 - optional dependency for interactive mode only
+
+    if questionary.confirm("Generate missing services and continue with this update?", default=False).unsafe_ask() is not True:
+        sys.exit("Setup cancelled; no changes made.")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.generate_missing and not args.update:
+        parser.error("--generate-missing requires --update")
     if args.project_dir is not None and not args.interactive:
         parser.error("--project-dir requires --interactive")
     if args.interactive:
@@ -442,13 +477,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     if errors:
         sys.exit("\n".join(errors))
 
+    unit_dir = Path(args.unit_dir)
+    if args.update:
+        try:
+            check_update(args, unit_dir, list(names))
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("Setup cancelled; no changes made.")
+
     if args.interactive:
         try:
             confirm_interactive_setup(args)
         except (KeyboardInterrupt, EOFError):
             sys.exit("Setup cancelled; no changes made.")
 
-    unit_dir = Path(args.unit_dir)
     if not args.dry_run and not os.access(unit_dir, os.W_OK):
         sys.exit(f"cannot write to {unit_dir} - run as root (sudo)")
 
