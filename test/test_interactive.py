@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import json
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable
@@ -44,13 +45,115 @@ def prompts(monkeypatch: pytest.MonkeyPatch, answers: list[object]) -> dict[str,
             assert value in kwargs["choices"]
         return Answer(value)
 
-    for kind in ("text", "confirm", "select"):
+    for kind in ("text", "confirm", "select", "checkbox"):
         monkeypatch.setattr(questionary, kind, prompt)
     return seen
 
 
 def base_answers(project: Path, units: Path, mode: str = "No backup") -> list[object]:
-    return ["guided", str(project), "", str(units), mode]
+    return ["guided", "Enter project directories manually", str(project), "", str(units), mode]
+
+
+def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parent = tmp_path / "projects"
+    service_b = make_project(parent, "serviceB", "docker-compose.yml")
+    service_a = make_project(parent, "serviceA", "compose.yaml")
+    service_c = make_project(parent, "serviceC", "docker-compose.yaml")
+    make_project(parent / "nested", "ignored")
+    (parent / "not-a-project").mkdir()
+    (parent / "compose.yml").write_text("services: {}\n")
+    units = tmp_path / "units"
+    units.mkdir()
+    config = tmp_path / "borg.yaml"
+    inspected: list[Path] = []
+
+    def sources(folder: Path, _docker: str, _external: bool) -> tuple[list[str], list[str], list[str]]:
+        inspected.append(folder)
+        return [f"/volumes/{folder.name}"], [], []
+
+    monkeypatch.setattr(cs, "project_sources", sources)
+    seen = prompts(
+        monkeypatch,
+        [
+            "guided",
+            "Scan a parent directory",
+            str(parent),
+            [str(service_b), str(service_c)],
+            str(units),
+            "Borgmatic",
+            "/repo",
+            "",
+            str(config),
+            "/pass",
+            "",
+            False,
+            "7",
+            "4",
+            "6",
+            "",
+            "",
+            False,
+            False,
+            True,
+        ],
+    )
+    cs.main(["-i", "--project-dir", str(parent), str(service_a)])
+    choices = seen["Select Compose projects (Space toggles, Enter accepts):"]["choices"]
+    assert [(choice.title, choice.value, choice.checked) for choice in choices] == [
+        ("serviceA", str(service_a), True),
+        ("serviceB", str(service_b), False),
+        ("serviceC", str(service_c), False),
+    ]
+    assert seen["Parent project directory:"]["default"] == str(parent)
+    assert sorted(p.name for p in units.iterdir()) == ["guided-backup.service", "guided-serviceB.service", "guided-serviceC.service", "guided.target"]
+    assert inspected == [service_b, service_c]
+    cfg = config.read_text()
+    assert json.dumps(str(service_b)) in cfg
+    assert json.dumps(str(service_c)) in cfg
+    assert json.dumps(str(service_a)) not in cfg
+    assert "/volumes/serviceB" in cfg
+    assert "/volumes/serviceC" in cfg
+    assert all("guided-serviceA.service" not in call for call in fake_run.calls)
+
+
+@pytest.mark.parametrize("answer", [[], None, KeyboardInterrupt(), EOFError()])
+def test_cancel_scanned_selection(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: object) -> None:
+    make_project(tmp_path, "app")
+    seen = prompts(monkeypatch, ["guided", "Scan a parent directory", str(tmp_path), answer])
+    with pytest.raises(SystemExit, match="Setup cancelled; no changes made"):
+        cs.main(["-i", "--project-dir", str(tmp_path)])
+    if answer == []:
+        validate = seen["Select Compose projects (Space toggles, Enter accepts):"]["validate"]
+        assert isinstance(validate([]), str)
+    assert fake_run.calls == []
+
+
+def test_scan_without_projects(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_project(tmp_path / "nested", "app")
+    prompts(monkeypatch, ["guided", "Scan a parent directory", str(tmp_path)])
+    with pytest.raises(SystemExit, match="No Compose projects found in immediate subdirectories"):
+        cs.main(["-i"])
+    assert fake_run.calls == []
+
+
+def test_scan_read_error(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(_path: Path) -> Any:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    seen = prompts(monkeypatch, ["guided", "Scan a parent directory", str(tmp_path)])
+    with pytest.raises(SystemExit, match="Cannot scan project directory.*access denied"):
+        cs.main(["-i"])
+    assert isinstance(seen["Parent project directory:"]["validate"](str(tmp_path / "missing")), str)
+    assert fake_run.calls == []
+
+
+def test_project_dir_requires_interactive(cs: ModuleType, fake_run: FakeRunner, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cs.main(["--project-dir", "/projects"])
+    assert exc.value.code == 2
+    assert "--project-dir requires --interactive" in capsys.readouterr().err
+    assert fake_run.calls == []
 
 
 def test_units_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -211,7 +314,7 @@ def test_prompt_validation(cs: ModuleType, terminal: None, tmp_path: Path, monke
 def test_real_terminal_prompts(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     project = make_project(tmp_path, "app")
     units = tmp_path / "units"
-    replies = iter(["\r", str(project) + "\r", "\r", "\r", "\r", "n", "y", "y"])
+    replies = iter(["\r", "\r", str(project) + "\r", "\r", "\r", "\r", "n", "y", "y"])
     with create_pipe_input() as pipe:
 
         def wrap(factory: Callable[..., questionary.Question]) -> Callable[..., questionary.Question]:
@@ -231,3 +334,30 @@ def test_real_terminal_prompts(cs: ModuleType, fake_run: FakeRunner, terminal: N
     assert "myapps-app.service" in out
     assert "Start projects now: False" in out
     assert "Preview only: True" in out
+
+
+def test_real_terminal_checkbox(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    make_project(tmp_path, "serviceA")
+    make_project(tmp_path, "serviceB", "compose.yml")
+    make_project(tmp_path, "serviceC")
+    units = tmp_path / "units"
+    replies = iter(["\r", "\r", "\r", " \x1b[B \r", "\r", "\r", "n", "y", "y"])
+    with create_pipe_input() as pipe:
+
+        def wrap(factory: Callable[..., questionary.Question]) -> Callable[..., questionary.Question]:
+            def prompt(*args: Any, **kwargs: Any) -> questionary.Question:
+                question = factory(*args, **kwargs, input=pipe, output=DummyOutput())
+                pipe.send_text(next(replies))
+                return question
+
+            return prompt
+
+        for kind in ("text", "confirm", "select", "checkbox"):
+            monkeypatch.setattr(questionary, kind, wrap(getattr(questionary, kind)))
+        cs.main(["-i", "--project-dir", str(tmp_path), "--unit-dir", str(units)])
+    assert not units.exists()
+    assert fake_run.calls == []
+    out = capsys.readouterr().out
+    assert "myapps-serviceA.service" in out
+    assert "myapps-serviceB.service" in out
+    assert "myapps-serviceC.service" not in out

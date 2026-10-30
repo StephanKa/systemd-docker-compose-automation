@@ -226,6 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("folders", nargs="*", metavar="FOLDER", help="project folders, absolute or relative to the current directory (each must contain a compose file)")
     ap.add_argument("-i", "--interactive", action="store_true", help="guide setup with interactive prompts (requires the interactive extra)")
+    ap.add_argument("--project-dir", metavar="DIRECTORY", help="prefill the parent directory to scan for Compose projects (requires --interactive; immediate subdirectories only)")
     ap.add_argument("-t", "--target", default="myapps", help="target name, without .target (default: myapps)")
     ap.add_argument("--unit-dir", default="/etc/systemd/system", help="where to write units (default: /etc/systemd/system)")
     ap.add_argument("--no-start", action="store_true", help="enable the project services but do not start them now")
@@ -286,8 +287,40 @@ def interactive_setup(args: argparse.Namespace) -> None:
     print("\nGuided setup: Enter accepts a default; Ctrl-C cancels without changes.")
     print("A systemd target groups your Compose projects so they start at boot and can be stopped together.")
     args.target = text("Target name:", args.target, lambda v: bool(re.fullmatch(r"[A-Za-z0-9_-]+", v.strip())) or "Use only letters, digits, '_' and '-'.")
-    print("Add one project directory per prompt, relative to the current directory or absolute. Each needs a compose file.")
-    args.folders = values("Project directory:", args.folders, needed=True, validate=folder_valid)
+    source = questionary.select(
+        "Choose project input:",
+        choices=["Enter project directories manually", "Scan a parent directory"],
+        default="Scan a parent directory" if args.project_dir else "Enter project directories manually",
+    ).unsafe_ask()
+    if source == "Enter project directories manually":
+        print("Add one project directory per prompt, relative to the current directory or absolute. Each needs a compose file.")
+        args.folders = values("Project directory:", args.folders, needed=True, validate=folder_valid)
+    elif source == "Scan a parent directory":
+        print("Scan immediate subdirectories for Compose files; selected projects get service units and the configured backup.")
+        raw = text(
+            "Parent project directory:",
+            args.project_dir or "",
+            lambda v: Path(v.strip()).expanduser().is_dir() or "Enter an existing directory.",
+        )
+        try:
+            parent = Path(raw).expanduser().resolve()
+            projects = sorted((folder for folder in parent.iterdir() if folder.is_dir() and has_compose_file(folder)), key=lambda folder: folder.name)
+            defaults = {Path(folder).expanduser().resolve() for folder in args.folders}
+        except OSError as exc:
+            sys.exit(f"Cannot scan project directory {raw}: {exc}")
+        if not projects:
+            sys.exit(f"No Compose projects found in immediate subdirectories of {parent}; no changes made.")
+        selected = questionary.checkbox(
+            "Select Compose projects (Space toggles, Enter accepts):",
+            choices=[questionary.Choice(folder.name, value=str(folder), checked=folder.resolve() in defaults) for folder in projects],
+            validate=lambda choices: bool(choices) or "Select at least one Compose project.",
+        ).unsafe_ask()
+        paths = {str(folder) for folder in projects}
+        if not isinstance(selected, list) or not selected or not all(isinstance(folder, str) and folder in paths for folder in selected):
+            sys.exit("Setup cancelled; no changes made.")
+        args.folders = selected
+    else:
+        sys.exit("Setup cancelled; no changes made.")
     args.unit_dir = text("Systemd unit directory:", args.unit_dir, required)
 
     print("\nBackups stop all projects, run the backup, then restart the projects even if the backup fails.")
@@ -358,6 +391,8 @@ def confirm_interactive_setup(args: argparse.Namespace) -> None:
 def main(argv: Sequence[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.project_dir is not None and not args.interactive:
+        parser.error("--project-dir requires --interactive")
     if args.interactive:
         if not sys.stdin.isatty():
             sys.exit("--interactive requires a terminal on stdin; use command-line options for unattended setup")

@@ -91,6 +91,28 @@ Command-line options and folders prefill the prompts, for example:
 uv run python src/compose-systemd.py --interactive --dry-run -t myapp /opt/jellyfin
 ```
 
+To choose projects from a parent directory, select **Scan a parent directory**
+in the wizard, or prefill that mode and directory with:
+
+```bash
+uv run python src/compose-systemd.py --interactive --project-dir /srv/docker
+```
+
+For example, `/srv/docker/serviceA/docker-compose.yml` and
+`/srv/docker/serviceB/docker-compose.yml` appear as `serviceA` and `serviceB`
+in a sorted checkbox list. Press Space to toggle projects and Enter to accept;
+select at least one. Only immediate subdirectories containing a supported
+Compose file are listed; the parent itself and deeper nested projects are not
+included. Relative paths and `~` are supported. Positional project folders
+prefill checked entries when they match discovered projects; the final selection
+replaces that folder list. Scanning errors or finding no projects stops setup
+without changes.
+
+Selected projects get service units and, if Borgmatic is enabled, their folders
+and discovered volumes become backup sources. Unselected projects are excluded
+from those sources. A custom backup command still controls its own backup scope.
+Manual project-directory entry remains available.
+
 Review the summary and explicitly confirm before anything is generated.
 Choose preview mode to print files and commands without changing anything.
 Applying requires write access to the unit directory (normally root), just
@@ -199,6 +221,7 @@ systemctl list-timers 'myapp-*'
 | Option | Meaning |
 |---|---|
 | `-i, --interactive` | guided terminal setup with explanations and final confirmation; folders are optional in this mode |
+| `--project-dir` | prefill interactive scanning of immediate subdirectories for a selectable list of Compose projects; requires `--interactive` |
 | `FOLDER...` | project folders, each needs a compose file (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`) |
 | `-t, --target` | target name without `.target` (default `myapps`) |
 | `--unit-dir` | where to write units (default `/etc/systemd/system`) |
