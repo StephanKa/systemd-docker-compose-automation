@@ -115,7 +115,27 @@ and discovered volumes become backup sources. Unselected projects are excluded
 from those sources. A custom backup command still controls its own backup scope.
 Manual project-directory entry remains available.
 
-Review the summary and explicitly confirm before anything is generated.
+The wizard reads generated units for the chosen target from the unit directory.
+When available, **Select existing projects** offers their current
+`WorkingDirectory` paths as a checked project list; paths without a Compose file
+are reported and omitted. Existing projects also prefill checked entries when
+scanning, unless positional folders supply the selection. Backup settings still
+come from command-line options and your answers, not from existing unit files.
+
+Review the live file plan and explicitly confirm before anything is generated.
+It labels files as create, update, unchanged, or remove and displays unified
+diffs, including the Borgmatic configuration and stale generated units.
+Choose **Apply all changes** or **Choose changes individually** to update/remove
+a file, keep it, or skip creating a new file.
+**Refresh** rereads files and Docker backup sources; **Edit setup** returns to
+the questions and discovers projects again. Unmanaged files and files generated
+for another target are never overwritten.
+
+After final confirmation, files and backup sources are checked again. If they
+changed during the session, the wizard requires a refreshed review and another
+confirmation. Unchanged and kept files are not rewritten, and only approved
+stale units are disabled and removed. The selected boot-enabling and startup
+options still apply to selected services, even when their files are unchanged.
 Choose preview mode to print files and commands without changing anything.
 Applying requires write access to the unit directory (normally root), just
 like non-interactive use. To apply as root using the installed environment:
@@ -128,8 +148,7 @@ Ctrl-C, end-of-input, or declining the final confirmation cancels without
 changes. Interactive mode requires a terminal; unattended invocations should
 continue using the existing options. The wizard does **not** create passphrase
 files, initialize Borg repositories, or configure SSH; follow the one-time
-backup instructions below. Reapplying still overwrites generated files and
-removes stale generated units. A configured backup timer is enabled and
+backup instructions below. A configured backup timer is enabled and
 started even when project startup is disabled. For a new backup repository,
 leave scheduling disabled until initialization and a successful first backup.
 
@@ -138,9 +157,11 @@ leave scheduling disabled until initialization and a successful first backup.
 ### Updating generated services and backup configuration
 
 Use `--update` to regenerate the target, selected project services, and optional
-backup configuration. Supply the complete desired project list and backup
-options again; previous options are not loaded from generated files. Omitted
-projects and backup units are pruned as in normal generation. This does not
+backup configuration. For unattended updates, supply the complete desired project
+list and backup options again; previous options are not loaded from generated
+files. Omitted projects and backup units are pruned as in normal generation.
+Interactive updates discover existing projects and let you review diffs and
+choose which changes and removals to apply, as described above. This does not
 pull container images or restart already-active project services.
 
 ```bash
