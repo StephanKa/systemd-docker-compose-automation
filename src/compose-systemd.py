@@ -25,6 +25,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -289,25 +290,47 @@ def interactive_setup(args: argparse.Namespace) -> None:
     print("\nGuided setup: Enter accepts a default; Ctrl-C cancels without changes.")
     print("A systemd target groups your Compose projects so they start at boot and can be stopped together.")
     args.target = text("Target name:", args.target, lambda v: bool(re.fullmatch(r"[A-Za-z0-9_-]+", v.strip())) or "Use only letters, digits, '_' and '-'.")
+    args.unit_dir = str(Path(text("Systemd unit directory:", args.unit_dir, required)).expanduser().resolve())
+    existing = interactive_units(Path(args.unit_dir), args.target)
+    discovered: list[str] = []
+    for path, content in existing.items():
+        print(f"Existing unit: {path.name}")
+        for line in content.splitlines():
+            if line.startswith("WorkingDirectory="):
+                folder = line.partition("=")[2]
+                if folder_valid(folder) is True:
+                    discovered.append(folder)
+                else:
+                    print(f"note: {path.name}: project directory is unavailable or has no Compose file: {folder}")
+    inputs = ["Enter project directories manually", "Scan a parent directory"]
+    if discovered:
+        inputs.append("Select existing projects")
     source = questionary.select(
         "Choose project input:",
-        choices=["Enter project directories manually", "Scan a parent directory"],
-        default="Scan a parent directory" if args.project_dir else "Enter project directories manually",
+        choices=inputs,
+        default="Scan a parent directory" if args.project_dir else "Select existing projects" if discovered and not args.folders else "Enter project directories manually",
     ).unsafe_ask()
     if source == "Enter project directories manually":
         print("Add one project directory per prompt, relative to the current directory or absolute. Each needs a compose file.")
         args.folders = values("Project directory:", args.folders, needed=True, validate=folder_valid)
-    elif source == "Scan a parent directory":
-        print("Scan immediate subdirectories for Compose files; selected projects get service units and the configured backup.")
-        raw = text(
-            "Parent project directory:",
-            args.project_dir or "",
-            lambda v: Path(v.strip()).expanduser().is_dir() or "Enter an existing directory.",
+    elif source in ("Scan a parent directory", "Select existing projects"):
+        print(
+            "Select existing projects."
+            if source == "Select existing projects"
+            else "Scan immediate subdirectories for Compose files; selected projects get service units and the configured backup."
         )
+        raw = ""
+        if source == "Scan a parent directory":
+            raw = text(
+                "Parent project directory:",
+                args.project_dir or "",
+                lambda v: Path(v.strip()).expanduser().is_dir() or "Enter an existing directory.",
+            )
         try:
             parent = Path(raw).expanduser().resolve()
-            projects = sorted((folder for folder in parent.iterdir() if folder.is_dir() and has_compose_file(folder)), key=lambda folder: folder.name)
-            defaults = {Path(folder).expanduser().resolve() for folder in args.folders}
+            candidates = (folder for folder in parent.iterdir() if folder.is_dir() and has_compose_file(folder)) if raw else (Path(folder) for folder in discovered)
+            projects = sorted(set(candidates), key=str)
+            defaults = {Path(folder).expanduser().resolve() for folder in (args.folders or discovered)}
         except OSError as exc:
             sys.exit(f"Cannot scan project directory {raw}: {exc}")
         if not projects:
@@ -323,8 +346,6 @@ def interactive_setup(args: argparse.Namespace) -> None:
         args.folders = selected
     else:
         sys.exit("Setup cancelled; no changes made.")
-    args.unit_dir = text("Systemd unit directory:", args.unit_dir, required)
-
     print("\nBackups stop all projects, run the backup, then restart the projects even if the backup fails.")
     mode = questionary.select(
         "Backup mode:",
@@ -337,7 +358,7 @@ def interactive_setup(args: argparse.Namespace) -> None:
         args.backup_cmd = None
         print("Borgmatic backs up project folders and existing named Docker volumes to local paths or SSH repository URLs.")
         args.borg_repo = values("Borg repository path or URL:", args.borg_repo, needed=True)
-        args.borg_config = text("Borgmatic config file:", args.borg_config or f"/etc/borgmatic.d/{args.target}.yaml", required)
+        args.borg_config = str(Path(text("Borgmatic config file:", args.borg_config or f"/etc/borgmatic.d/{args.target}.yaml", required)).expanduser().resolve())
         print("The passphrase file must be created separately with mode 600. This wizard does not initialize repositories or create encryption keys.")
         args.borg_passphrase_file = text("Passphrase file:", args.borg_passphrase_file or f"/etc/borgmatic/{args.target}.passphrase", required)
         args.exclude = values("Exclude pattern (e.g. */cache):", args.exclude)
@@ -384,11 +405,210 @@ def confirm_interactive_setup(args: argparse.Namespace) -> None:
     if args.backup_dir:
         print(f"Extra backup mount: {args.backup_dir}")
     print(f"Start projects now: {not args.no_start}\nPreview only: {args.dry_run}")
-    print("Applying overwrites generated files and disables/removes stale generated units for this target.")
+    print("Applying writes approved changes and disables/removes only approved stale generated units for this target.")
     if args.timer:
         print("The backup timer will be enabled and started, even if project startup is disabled.")
     if questionary.confirm("Continue with this setup?", default=False).unsafe_ask() is not True:
         sys.exit("Setup cancelled; no changes made.")
+
+
+def interactive_units(unit_dir: Path, target: str) -> dict[Path, str]:
+    """Read only units owned by this target, afresh on every call."""
+    found: dict[Path, str] = {}
+    try:
+        paths = {unit_dir / f"{target}.target"}
+        paths.update(unit_dir.glob(f"{target}-*.service"))
+        paths.update(unit_dir.glob(f"{target}-*.timer"))
+        for path in sorted(paths):
+            if not path.exists():
+                continue
+            content = path.read_text()
+            first = content.splitlines()
+            if first and first[0].startswith(MARKER) and f"(target: {target})" in first[0]:
+                found[path] = content
+    except OSError as exc:
+        sys.exit(f"Cannot read existing units in {unit_dir}: {exc}")
+    return found
+
+
+def interactive_plan(args: argparse.Namespace) -> tuple[dict[Path, str], dict[Path, str | None], set[Path]]:
+    """Regenerate proposed content and snapshot files without modifying them."""
+    unit_dir = Path(args.unit_dir)
+    target = args.target
+    docker = shutil.which("docker") or "/usr/bin/docker"
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    names: dict[str, Path] = {}
+    for raw in args.folders:
+        folder = Path(raw).expanduser().resolve()
+        name = sanitize(folder.name)
+        if not folder.is_dir() or not has_compose_file(folder):
+            sys.exit(f"Project directory is unavailable or has no Compose file: {folder}; no changes made.")
+        if not name or name in names:
+            sys.exit(f"Cannot derive a unique unit name for {folder}; no changes made.")
+        names[name] = folder
+    if not names:
+        sys.exit("Select at least one Compose project; no changes made.")
+    if "backup" in names and (args.backup_cmd or args.borg_repo):
+        sys.exit("Project name 'backup' conflicts with the backup service; choose another project directory name; no changes made.")
+    proposed = {unit_dir / f"{target}.target": target_unit(target)}
+    proposed.update({unit_dir / f"{target}-{name}.service": project_unit(target, name, folder, docker) for name, folder in names.items()})
+    mounts = [args.backup_dir] if args.backup_dir else []
+    backup_cmd = args.backup_cmd
+    config_path: Path | None = None
+    if args.borg_repo:
+        config_path = Path(args.borg_config or f"/etc/borgmatic.d/{target}.yaml")
+        if config_path.parent == unit_dir and config_path.name in {
+            f"{target}.target",
+            f"{target}-backup.service",
+            f"{target}-backup.timer",
+            *(f"{target}-{name}.service" for name in names),
+        }:
+            sys.exit("Borgmatic config path conflicts with a systemd unit path; choose another config file; no changes made.")
+        passfile = args.borg_passphrase_file or f"/etc/borgmatic/{target}.passphrase"
+        sources = [str(folder) for folder in names.values()]
+        for folder in names.values():
+            volumes, binds, notes = project_sources(folder, docker, args.include_external_binds)
+            sources.extend(volumes + binds)
+            for note in notes:
+                print(f"note: {note}")
+        proposed[config_path] = borgmatic_config(
+            target, list(dict.fromkeys(sources)), args.exclude, args.borg_repo, passfile, (args.keep_daily, args.keep_weekly, args.keep_monthly)
+        )
+        borgmatic = shutil.which("borgmatic") or "/usr/bin/borgmatic"
+        backup_cmd = f"{borgmatic} --config {config_path} --verbosity 1 --stats"
+        mounts.extend(repo for repo in args.borg_repo if repo.startswith("/"))
+        pf = Path(passfile)
+        if not pf.is_file():
+            print(f"note: passphrase file {passfile} does not exist yet (create it with mode 600)")
+        elif pf.stat().st_mode & 0o077:
+            print(f"warning: {passfile} is readable by others, run: chmod 600 {passfile}")
+    if backup_cmd:
+        proposed[unit_dir / f"{target}-backup.service"] = backup_unit(target, backup_cmd, mounts, systemctl)
+        if args.timer:
+            proposed[unit_dir / f"{target}-backup.timer"] = timer_unit(target, args.timer)
+    existing = interactive_units(unit_dir, target)
+    stale = set(existing) - set(proposed)
+    snapshot: dict[Path, str | None] = dict(existing)
+    try:
+        for path in proposed:
+            content = path.read_text() if path.exists() else None
+            snapshot[path] = content
+            if content is not None:
+                first = content.splitlines()
+                if not first or not first[0].startswith(MARKER) or f"(target: {target})" not in first[0]:
+                    sys.exit(f"{path} exists and was not generated for target {target} by this script; choose another target or file path; no changes made.")
+    except OSError as exc:
+        sys.exit(f"Cannot read existing file {path}: {exc}")
+    return proposed, snapshot, stale
+
+
+def review_interactive_setup(args: argparse.Namespace) -> tuple[dict[Path, str], set[Path], set[Path]]:
+    """Collect approval for a live plan before making any changes."""
+    import questionary  # noqa: PLC0415 - optional dependency for interactive mode only
+
+    while True:
+        proposed, snapshot, stale = interactive_plan(args)
+        writes = {path: content for path, content in proposed.items() if snapshot[path] != content}
+        removals = set(stale)
+        print("\nLive file review:")
+        for path in sorted(set(proposed) | stale):
+            old = snapshot[path]
+            new = proposed.get(path, "")
+            status = "remove" if path in stale else "create" if old is None else "update" if old != new else "unchanged"
+            print(f"{status}: {path}")
+            if status != "unchanged":
+                diff = difflib.unified_diff(
+                    (old or "").splitlines(keepends=True),
+                    new.splitlines(keepends=True),
+                    fromfile=str(path) if old is not None else "/dev/null",
+                    tofile=str(path) if new else "/dev/null",
+                )
+                print("".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in diff), end="")
+        if args.update:
+            names = [sanitize(Path(folder).expanduser().resolve().name) for folder in args.folders]
+            check_update(args, Path(args.unit_dir), names)
+        action = questionary.select(
+            "How should these changes be handled?",
+            choices=["Apply all changes", "Choose changes individually", "Refresh", "Edit setup", "Cancel"],
+        ).unsafe_ask()
+        if action == "Refresh":
+            continue
+        if action == "Edit setup":
+            interactive_setup(args)
+            continue
+        if action == "Choose changes individually":
+            for path in sorted(set(writes) | removals):
+                operation = "Remove" if path in removals else "Create" if snapshot[path] is None else "Update"
+                skip = "Skip creation" if snapshot[path] is None else "Keep existing"
+                choice = questionary.select(f"{operation} {path}?", choices=[operation, skip]).unsafe_ask()
+                if choice == skip:
+                    writes.pop(path, None)
+                    removals.discard(path)
+                    print(f"Keeping existing state: {path}")
+                elif choice != operation:
+                    sys.exit("Setup cancelled; no changes made.")
+        elif action != "Apply all changes":
+            sys.exit("Setup cancelled; no changes made.")
+        available = (set(proposed) - {path for path, content in snapshot.items() if content is None and path not in writes}) | (stale - removals)
+        if Path(args.unit_dir) / f"{args.target}.target" not in available and any(path.name.endswith(".service") and path in available for path in proposed):
+            sys.exit("Cannot create project services without their target; no changes made.")
+        backup_path = Path(args.unit_dir) / f"{args.target}-backup.service"
+        timer_path = Path(args.unit_dir) / f"{args.target}-backup.timer"
+        if timer_path in writes and backup_path not in available:
+            sys.exit("Cannot create or update a backup timer without its backup service; no changes made.")
+        config_path = Path(args.borg_config or f"/etc/borgmatic.d/{args.target}.yaml")
+        if args.borg_repo and backup_path in writes and config_path not in available:
+            sys.exit("Cannot create or update a Borgmatic backup service without its configuration; no changes made.")
+        print(f"Approved: {len(writes)} writes, {len(removals)} removals.")
+        confirm_interactive_setup(args)
+        refreshed = interactive_plan(args)
+        if refreshed != (proposed, snapshot, stale):
+            print("Files or backup sources changed during review; review the refreshed plan before applying.")
+            continue
+        return writes, removals, available
+
+
+def apply_interactive_setup(args: argparse.Namespace) -> None:
+    """Apply only reviewed changes, independently of the unattended writer."""
+    try:
+        writes, removals, available = review_interactive_setup(args)
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("Setup cancelled; no changes made.")
+    if not writes and not removals:
+        print("No file changes approved; applying the selected startup/enable options only.")
+    unit_dir = Path(args.unit_dir)
+    if (writes or removals) and not args.dry_run and not os.access(unit_dir, os.W_OK):
+        sys.exit(f"cannot write to {unit_dir} - run as root (sudo)")
+    config_path = Path(args.borg_config or f"/etc/borgmatic.d/{args.target}.yaml") if args.borg_repo else None
+    for path, content in writes.items():
+        if args.dry_run:
+            print(f"\n--- {path} ---\n{content}", end="")
+        else:
+            if path == config_path:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            if path == config_path:
+                path.chmod(0o600)
+            print(f"wrote {path}")
+    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    for path in sorted(removals):
+        run([systemctl, "disable", "--now", path.name], args.dry_run)
+        if not args.dry_run:
+            path.unlink()
+    if writes or removals:
+        run([systemctl, "daemon-reload"], args.dry_run)
+    if unit_dir / f"{args.target}.target" in available:
+        run([systemctl, "enable", f"{args.target}.target"], args.dry_run)
+    services = [f"{args.target}-{sanitize(Path(folder).expanduser().resolve().name)}.service" for folder in args.folders]
+    services = [name for name in services if unit_dir / name in available]
+    if services:
+        run([systemctl, "enable"] + ([] if args.no_start else ["--now"]) + services, args.dry_run)
+    if args.timer and unit_dir / f"{args.target}-backup.timer" in available:
+        run([systemctl, "enable", "--now", f"{args.target}-backup.timer"], args.dry_run)
+    if unit_dir / f"{args.target}-backup.service" in available:
+        print(f"\nManual backup: sudo systemctl start {args.target}-backup.service")
+    if config_path in writes:
+        print(f"First time only: sudo borgmatic --config {config_path} repo-create --encryption repokey-blake2")
 
 
 def check_update(args: argparse.Namespace, unit_dir: Path, names: Sequence[str]) -> None:
@@ -478,6 +698,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.exit("\n".join(errors))
 
     unit_dir = Path(args.unit_dir)
+    if args.interactive:
+        apply_interactive_setup(args)
+        return
     if args.update:
         try:
             check_update(args, unit_dir, list(names))

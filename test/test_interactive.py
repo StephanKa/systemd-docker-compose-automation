@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import builtins
 import json
 from pathlib import Path
@@ -51,7 +52,7 @@ def prompts(monkeypatch: pytest.MonkeyPatch, answers: list[object]) -> dict[str,
 
 
 def base_answers(project: Path, units: Path, mode: str = "No backup") -> list[object]:
-    return ["guided", "Enter project directories manually", str(project), "", str(units), mode]
+    return ["guided", str(units), "Enter project directories manually", str(project), "", mode]
 
 
 def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,10 +77,10 @@ def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake
         monkeypatch,
         [
             "guided",
+            str(units),
             "Scan a parent directory",
             str(parent),
             [str(service_b), str(service_c)],
-            str(units),
             "Borgmatic",
             "/repo",
             "",
@@ -94,6 +95,7 @@ def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake
             "",
             False,
             False,
+            "Apply all changes",
             True,
         ],
     )
@@ -106,7 +108,7 @@ def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake
     ]
     assert seen["Parent project directory:"]["default"] == str(parent)
     assert sorted(p.name for p in units.iterdir()) == ["guided-backup.service", "guided-serviceB.service", "guided-serviceC.service", "guided.target"]
-    assert inspected == [service_b, service_c]
+    assert inspected == [service_b, service_c] * 2
     cfg = config.read_text()
     assert json.dumps(str(service_b)) in cfg
     assert json.dumps(str(service_c)) in cfg
@@ -119,7 +121,7 @@ def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake
 @pytest.mark.parametrize("answer", [[], None, KeyboardInterrupt(), EOFError()])
 def test_cancel_scanned_selection(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: object) -> None:
     make_project(tmp_path, "app")
-    seen = prompts(monkeypatch, ["guided", "Scan a parent directory", str(tmp_path), answer])
+    seen = prompts(monkeypatch, ["guided", str(tmp_path / "units"), "Scan a parent directory", str(tmp_path), answer])
     with pytest.raises(SystemExit, match="Setup cancelled; no changes made"):
         cs.main(["-i", "--project-dir", str(tmp_path)])
     if answer == []:
@@ -130,7 +132,7 @@ def test_cancel_scanned_selection(cs: ModuleType, fake_run: FakeRunner, terminal
 
 def test_scan_without_projects(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     make_project(tmp_path / "nested", "app")
-    prompts(monkeypatch, ["guided", "Scan a parent directory", str(tmp_path)])
+    prompts(monkeypatch, ["guided", str(tmp_path / "units"), "Scan a parent directory", str(tmp_path)])
     with pytest.raises(SystemExit, match="No Compose projects found in immediate subdirectories"):
         cs.main(["-i"])
     assert fake_run.calls == []
@@ -141,7 +143,7 @@ def test_scan_read_error(cs: ModuleType, fake_run: FakeRunner, terminal: None, t
         raise PermissionError("access denied")
 
     monkeypatch.setattr(Path, "iterdir", denied)
-    seen = prompts(monkeypatch, ["guided", "Scan a parent directory", str(tmp_path)])
+    seen = prompts(monkeypatch, ["guided", str(tmp_path / "units"), "Scan a parent directory", str(tmp_path)])
     with pytest.raises(SystemExit, match="Cannot scan project directory.*access denied"):
         cs.main(["-i"])
     assert isinstance(seen["Parent project directory:"]["validate"](str(tmp_path / "missing")), str)
@@ -160,14 +162,14 @@ def test_units_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_p
     project = make_project(tmp_path, "app")
     units = tmp_path / "units"
     units.mkdir()
-    seen = prompts(monkeypatch, [*base_answers(project, units), False, False, True])
+    seen = prompts(monkeypatch, [*base_answers(project, units), False, False, "Apply all changes", True])
     cs.main(["--interactive", "--borg-repo", "/old", "--timer", "daily", "--backup-dir", "/old"])
     assert sorted(p.name for p in units.iterdir()) == ["guided-app.service", "guided.target"]
     assert fake_run.calls[-1] == ["/usr/bin/systemctl", "enable", "guided-app.service"]
     assert seen["Continue with this setup?"]["default"] is False
     out = capsys.readouterr().out
     assert "systemd target groups" in out
-    assert "disables/removes stale" in out
+    assert "disables/removes only approved stale" in out
     assert "Backup: none" in out
 
 
@@ -184,6 +186,7 @@ def test_interactive_update(
     answers = [*base_answers(project, units), False, False]
     if not existing:
         answers.append(True)
+    answers.append("Apply all changes")
     seen = prompts(monkeypatch, [*answers, True])
     cs.main(["--interactive", "--update"])
     message = "Generate missing services and continue with this update?"
@@ -212,7 +215,7 @@ def test_cancel_missing_services_update(cs: ModuleType, fake_run: FakeRunner, te
 
 def test_cancel_final_update_confirmation(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = make_project(tmp_path, "app")
-    prompts(monkeypatch, [*base_answers(project, tmp_path), False, False, True, False])
+    prompts(monkeypatch, [*base_answers(project, tmp_path), False, False, True, "Apply all changes", False])
     with pytest.raises(SystemExit, match="Setup cancelled; no changes made"):
         cs.main(["-i", "--update"])
     assert not (tmp_path / "guided.target").exists()
@@ -221,7 +224,7 @@ def test_cancel_final_update_confirmation(cs: ModuleType, fake_run: FakeRunner, 
 
 def test_interactive_update_generate_missing_skips_offer(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = make_project(tmp_path, "app")
-    seen = prompts(monkeypatch, [*base_answers(project, tmp_path), False, True, True])
+    seen = prompts(monkeypatch, [*base_answers(project, tmp_path), False, True, "Apply all changes", True])
     cs.main(["-i", "--update", "--generate-missing"])
     assert "Generate missing services and continue with this update?" not in seen
     assert "Continue with this setup?" in seen
@@ -255,6 +258,7 @@ def test_borgmatic_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, t
             "*-*-* 03:00:00",
             True,
             False,
+            "Apply all changes",
             True,
         ],
     )
@@ -275,7 +279,7 @@ def test_borgmatic_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, t
 def test_custom_backup_preview(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     project = make_project(tmp_path, "app")
     units = tmp_path / "not-created"
-    seen = prompts(monkeypatch, [*base_answers(project, units, "Custom command"), "/opt/backup --all", "/mnt/backup", "daily", True, True, True])
+    seen = prompts(monkeypatch, [*base_answers(project, units, "Custom command"), "/opt/backup --all", "/mnt/backup", "daily", True, True, "Apply all changes", True])
     cs.main(["-i", "--backup-cmd", "/previous", "--borg-repo", "/previous"])
     assert seen["Backup command (absolute executable path plus arguments):"]["default"] == "/previous"
     assert not units.exists()
@@ -288,7 +292,7 @@ def test_custom_backup_preview(cs: ModuleType, fake_run: FakeRunner, terminal: N
 
 def test_cli_values_are_prompt_defaults(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = make_project(tmp_path, "app")
-    seen = prompts(monkeypatch, [*base_answers(project, tmp_path), False, True, True])
+    seen = prompts(monkeypatch, [*base_answers(project, tmp_path), False, True, "Apply all changes", True])
     cs.main(["-i", "-t", "existing", "--unit-dir", str(tmp_path), "--no-start", "--dry-run", str(project)])
     assert seen["Target name:"]["default"] == "existing"
     assert seen["Project directory:"]["default"] == str(project)
@@ -372,7 +376,7 @@ def test_prompt_validation(cs: ModuleType, terminal: None, tmp_path: Path, monke
 def test_real_terminal_prompts(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     project = make_project(tmp_path, "app")
     units = tmp_path / "units"
-    replies = iter(["\r", "\r", str(project) + "\r", "\r", "\r", "\r", "n", "y", "y"])
+    replies = iter(["\r", "\r", "\r", str(project) + "\r", "\r", "\r", "n", "y", "\r", "y"])
     with create_pipe_input() as pipe:
 
         def wrap(factory: Callable[..., questionary.Question]) -> Callable[..., questionary.Question]:
@@ -399,7 +403,7 @@ def test_real_terminal_checkbox(cs: ModuleType, fake_run: FakeRunner, terminal: 
     make_project(tmp_path, "serviceB", "compose.yml")
     make_project(tmp_path, "serviceC")
     units = tmp_path / "units"
-    replies = iter(["\r", "\r", "\r", " \x1b[B \r", "\r", "\r", "n", "y", "y"])
+    replies = iter(["\r", "\r", "\r", "\r", " \x1b[B \r", "\r", "n", "y", "\r", "y"])
     with create_pipe_input() as pipe:
 
         def wrap(factory: Callable[..., questionary.Question]) -> Callable[..., questionary.Question]:
@@ -419,3 +423,285 @@ def test_real_terminal_checkbox(cs: ModuleType, fake_run: FakeRunner, terminal: 
     assert "myapps-serviceA.service" in out
     assert "myapps-serviceB.service" in out
     assert "myapps-serviceC.service" not in out
+
+
+@pytest.fixture
+def live_setup(cs: ModuleType, tmp_path: Path) -> argparse.Namespace:
+    project = make_project(tmp_path, "app")
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "guided.target").write_text(cs.target_unit("guided"))
+    (units / "guided-app.service").write_text(cs.project_unit("guided", "app", project, "/old/docker"))
+    args: argparse.Namespace = cs.build_parser().parse_args(["-i", "-t", "guided", "--unit-dir", str(units), "--no-start", str(project)])
+    return args
+
+
+def test_existing_projects_are_discovered(
+    cs: ModuleType, fake_run: FakeRunner, terminal: None, live_setup: argparse.Namespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    units = Path(live_setup.unit_dir)
+    missing = units / "guided-missing.service"
+    missing.write_text(cs.project_unit("guided", "missing", tmp_path / "missing", "/usr/bin/docker"))
+    (units / "other-app.service").write_text(cs.project_unit("other", "app", Path(live_setup.folders[0]), "/usr/bin/docker"))
+    (units / "guided-foreign.service").write_text("# handwritten\nWorkingDirectory=/foreign\n")
+    seen = prompts(
+        monkeypatch,
+        ["guided", str(units), "Select existing projects", live_setup.folders, "No backup", False, True, "Apply all changes", True],
+    )
+    cs.main(["-i", "-t", "guided", "--unit-dir", str(units)])
+    assert seen["Choose project input:"]["default"] == "Select existing projects"
+    choices = seen["Select Compose projects (Space toggles, Enter accepts):"]["choices"]
+    assert [(choice.value, choice.checked) for choice in choices] == [(live_setup.folders[0], True)]
+    out = capsys.readouterr().out
+    assert "project directory is unavailable" in out
+    assert "other-app.service" not in out
+    assert "guided-foreign.service" not in out
+    assert missing.exists()
+    assert fake_run.calls == []
+
+
+def test_individual_choices_keep_updated_and_stale_files(
+    cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    units = Path(live_setup.unit_dir)
+    app = units / "guided-app.service"
+    stale = units / "guided-old.service"
+    stale.write_text(cs.header("guided"))
+    old = app.read_text()
+    prompts(monkeypatch, ["Choose changes individually", "Keep existing", "Keep existing", True])
+    cs.apply_interactive_setup(live_setup)
+    assert app.read_text() == old
+    assert stale.exists()
+    assert fake_run.calls == [["/usr/bin/systemctl", "enable", "guided.target"], ["/usr/bin/systemctl", "enable", "guided-app.service"]]
+    out = capsys.readouterr().out
+    assert "-ExecStart=/old/docker compose up -d" in out
+    assert "+ExecStart=/usr/bin/docker compose up -d" in out
+    assert "unchanged:" in out
+    assert "No file changes approved" in out
+
+
+def test_individual_choices_apply_update_and_remove_stale(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    units = Path(live_setup.unit_dir)
+    target = units / "guided.target"
+    target_mtime = target.stat().st_mtime_ns
+    stale = units / "guided-old.service"
+    stale.write_text(cs.header("guided"))
+    foreign = units / "guided-foreign.timer"
+    foreign.write_text("# handwritten\n")
+    other = units / "guided-other.service"
+    other.write_text(cs.header("other"))
+    prompts(monkeypatch, ["Choose changes individually", "Update", "Remove", True])
+    cs.apply_interactive_setup(live_setup)
+    assert "/usr/bin/docker" in (units / "guided-app.service").read_text()
+    assert not stale.exists()
+    assert foreign.read_text() == "# handwritten\n"
+    assert other.read_text() == cs.header("other")
+    assert target.stat().st_mtime_ns == target_mtime
+    assert fake_run.calls[0] == ["/usr/bin/systemctl", "disable", "--now", stale.name]
+
+
+@pytest.mark.parametrize("no_start", [False, True])
+def test_unchanged_setup_is_not_rewritten(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, no_start: bool) -> None:
+    live_setup.no_start = no_start
+    app = Path(live_setup.unit_dir) / "guided-app.service"
+    app.write_text(cs.project_unit("guided", "app", Path(live_setup.folders[0]), "/usr/bin/docker"))
+    mtime = app.stat().st_mtime_ns
+    prompts(monkeypatch, ["Apply all changes", True])
+    cs.apply_interactive_setup(live_setup)
+    assert app.stat().st_mtime_ns == mtime
+    assert fake_run.calls == [
+        ["/usr/bin/systemctl", "enable", "guided.target"],
+        ["/usr/bin/systemctl", "enable", *([] if no_start else ["--now"]), "guided-app.service"],
+    ]
+
+
+def test_refresh_reads_new_disk_content(
+    cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app = Path(live_setup.unit_dir) / "guided-app.service"
+    seen = prompts(monkeypatch, ["Refresh", "Apply all changes", True])
+    fake_select = questionary.select
+    calls = 0
+
+    def select(message: str, **kwargs: Any) -> Answer:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            app.write_text(cs.project_unit("guided", "app", Path(live_setup.folders[0]), "/changed/docker"))
+        return Answer(fake_select(message, **kwargs).unsafe_ask())
+
+    monkeypatch.setattr(questionary, "select", select)
+    cs.apply_interactive_setup(live_setup)
+    assert "Continue with this setup?" in seen
+    assert "-ExecStart=/changed/docker compose up -d" in capsys.readouterr().out
+    assert "/usr/bin/docker" in app.read_text()
+    assert fake_run.calls
+
+
+def test_edit_setup_rediscovers_projects(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    units = Path(live_setup.unit_dir)
+    project = Path(live_setup.folders[0])
+    prompts(
+        monkeypatch,
+        ["Edit setup", "guided", str(units), "Select existing projects", [str(project)], "No backup", False, False, "Apply all changes", True],
+    )
+    cs.apply_interactive_setup(live_setup)
+    assert "/usr/bin/docker" in (units / "guided-app.service").read_text()
+    assert fake_run.calls
+
+
+@pytest.mark.parametrize("change", ["update", "create", "remove"])
+def test_changes_after_confirmation_require_new_review(
+    cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    units = Path(live_setup.unit_dir)
+    app = units / "guided-app.service"
+    new = units / "guided-late.timer"
+    old = app.read_text()
+    prompts(monkeypatch, ["Apply all changes", True, "Cancel"])
+    fake_confirm = questionary.confirm
+
+    def confirm(message: str, **kwargs: Any) -> Answer:
+        assert fake_run.calls == []
+        assert app.read_text() == old
+        if change == "update":
+            app.write_text(cs.header("guided") + "# concurrent update\n")
+        elif change == "create":
+            new.write_text(cs.header("guided"))
+        else:
+            app.unlink()
+        return Answer(fake_confirm(message, **kwargs).unsafe_ask())
+
+    monkeypatch.setattr(questionary, "confirm", confirm)
+    with pytest.raises(SystemExit, match="Setup cancelled; no changes made"):
+        cs.apply_interactive_setup(live_setup)
+    assert "changed during review" in capsys.readouterr().out
+    assert fake_run.calls == []
+    if change == "update":
+        assert "# concurrent update" in app.read_text()
+    elif change == "create":
+        assert new.exists()
+    else:
+        assert not app.exists()
+
+
+def test_backup_sources_refresh_before_apply(
+    cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "borg.yaml"
+    live_setup.borg_config = str(config)
+    live_setup.borg_repo = ["/repo"]
+    sources = iter([["/volumes/old"], ["/volumes/new"], ["/volumes/new"], ["/volumes/new"]])
+    monkeypatch.setattr(cs, "project_sources", lambda *_args: (next(sources), [], []))
+    prompts(monkeypatch, ["Apply all changes", True, "Apply all changes", True])
+    cs.apply_interactive_setup(live_setup)
+    assert "/volumes/new" in config.read_text()
+    assert "/volumes/old" not in config.read_text()
+    assert config.stat().st_mode & 0o777 == 0o600
+    assert "changed during review" in capsys.readouterr().out
+    assert fake_run.calls
+
+
+@pytest.mark.parametrize("content", ["# hand written\n", "# Generated by compose-systemd.py (target: other)\n"])
+def test_interactive_refuses_unowned_destination(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, content: str) -> None:
+    app = Path(live_setup.unit_dir) / "guided-app.service"
+    app.write_text(content)
+    with pytest.raises(SystemExit, match="was not generated for target guided"):
+        cs.apply_interactive_setup(live_setup)
+    assert app.read_text() == content
+    assert fake_run.calls == []
+
+
+def test_read_error_stops_before_changes(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(_path: Path) -> str:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(SystemExit, match="Cannot read existing units.*access denied"):
+        cs.apply_interactive_setup(live_setup)
+    assert fake_run.calls == []
+
+
+def test_skip_creation_does_not_enable_missing_service(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = Path(live_setup.unit_dir) / "guided-app.service"
+    app.unlink()
+    target = Path(live_setup.unit_dir) / "guided.target"
+    target.write_text(cs.header("guided"))
+    prompts(monkeypatch, ["Choose changes individually", "Skip creation", "Update", True])
+    cs.apply_interactive_setup(live_setup)
+    assert not app.exists()
+    assert fake_run.calls == [["/usr/bin/systemctl", "daemon-reload"], ["/usr/bin/systemctl", "enable", "guided.target"]]
+
+
+def test_preview_stale_removal_is_non_destructive(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    live_setup.dry_run = True
+    stale = Path(live_setup.unit_dir) / "guided-old.service"
+    stale.write_text(cs.header("guided"))
+    prompts(monkeypatch, ["Apply all changes", True])
+    cs.apply_interactive_setup(live_setup)
+    assert stale.exists()
+    assert fake_run.calls == []
+
+
+@pytest.mark.parametrize("skip", ["target", "backup", "config"])
+def test_inconsistent_creation_choices_are_rejected(
+    cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skip: str
+) -> None:
+    units = Path(live_setup.unit_dir)
+    target = units / "guided.target"
+    if skip == "target":
+        target.unlink()
+        answers: list[object] = ["Choose changes individually", "Update", "Skip creation"]
+    elif skip == "backup":
+        live_setup.backup_cmd = "/backup"
+        live_setup.timer = "daily"
+        answers = ["Choose changes individually", "Update", "Skip creation", "Create"]
+    else:
+        live_setup.borg_config = str(tmp_path / "borg.yaml")
+        live_setup.borg_repo = ["/repo"]
+        monkeypatch.setattr(cs, "project_sources", lambda *_args: ([], [], []))
+        answers = ["Choose changes individually", "Skip creation", "Update", "Create"]
+    prompts(monkeypatch, answers)
+    with pytest.raises(SystemExit, match="Cannot create"):
+        cs.apply_interactive_setup(live_setup)
+    assert fake_run.calls == []
+    assert "/old/docker" in (units / "guided-app.service").read_text()
+    assert not (units / "guided-backup.service").exists()
+
+
+@pytest.mark.parametrize("conflict", ["project", "config"])
+def test_conflicting_generated_paths_are_rejected(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, tmp_path: Path, conflict: str) -> None:
+    if conflict == "project":
+        live_setup.folders = [str(make_project(tmp_path, "backup"))]
+        live_setup.backup_cmd = "/backup"
+    else:
+        live_setup.borg_config = str(Path(live_setup.unit_dir) / "guided-app.service")
+        live_setup.borg_repo = ["/repo"]
+    with pytest.raises(SystemExit, match="conflicts"):
+        cs.apply_interactive_setup(live_setup)
+    assert fake_run.calls == []
+
+
+def test_interrupt_during_apply_does_not_claim_no_changes(cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts(monkeypatch, ["Apply all changes", True])
+
+    def interrupted(_cmd: list[str], _dry: bool) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cs, "run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cs.apply_interactive_setup(live_setup)
+    assert "/usr/bin/docker" in (Path(live_setup.unit_dir) / "guided-app.service").read_text()
+    assert fake_run.calls == []
+
+
+def test_diff_handles_missing_trailing_newline(
+    cs: ModuleType, fake_run: FakeRunner, live_setup: argparse.Namespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    app = Path(live_setup.unit_dir) / "guided-app.service"
+    app.write_text(cs.header("guided") + "old content")
+    prompts(monkeypatch, ["Cancel"])
+    with pytest.raises(SystemExit, match="Setup cancelled"):
+        cs.apply_interactive_setup(live_setup)
+    assert "-old content\n\\ No newline at end of file\n+" in capsys.readouterr().out
+    assert fake_run.calls == []
