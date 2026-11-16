@@ -15,6 +15,7 @@ For a target name `<target>` (default `myapps`):
 |---|---|
 | `<target>.target` | groups all projects |
 | `<target>-<folder>.service` | one per project folder (`docker compose up -d` / `stop`) |
+| `<target>-ntfy-notify@.service` | optional ntfy notification handler for project startup failures |
 | `<target>-backup.service` | optional: stop target -> backup -> attempt to restart target |
 | `<target>-backup.timer` | optional schedule for the backup |
 | `/etc/borgmatic.d/<target>.yaml` | borgmatic config (with `--borg-repo`) |
@@ -29,9 +30,13 @@ borgmatic config without the script's generated marker is not overwritten.
 
 Backups restart all configured projects, including projects that were stopped
 before the backup. Restarting is not guaranteed if the host fails or Docker /
-systemd cannot start a project. A project service being `active` means
-`docker compose up -d` succeeded, not that its containers remain healthy;
-use `docker compose ps` and application health checks for that.
+systemd cannot start a project. Project units wait up to four minutes for
+Compose containers to reach `running` (or `healthy` when a health check is
+configured); a startup failure is reported by systemd. This is a startup check,
+not ongoing monitoring, so use `docker compose ps` and application health
+checks to inspect containers after startup. When configured, a failed project
+start triggers an ntfy notification with the failed unit name and a journal
+lookup hint.
 
 ## Requirements
 
@@ -83,8 +88,9 @@ uv sync --extra interactive
 uv run python src/compose-systemd.py --interactive
 ```
 
-The wizard explains project grouping, backup choices (none, borgmatic, or a
-custom command), repositories, excludes, retention, scheduling, and startup.
+The wizard explains project grouping, optional ntfy startup notifications,
+backup choices (none, borgmatic, or a custom command), repositories, excludes,
+retention, scheduling, and startup.
 Enter accepts a displayed default; add directories, repositories, and exclude
 patterns one at a time, then submit an empty answer to finish each list.
 Command-line options and folders prefill the prompts, for example:
@@ -119,8 +125,9 @@ The wizard reads generated units for the chosen target from the unit directory.
 When available, **Select existing projects** offers their current
 `WorkingDirectory` paths as a checked project list; paths without a Compose file
 are reported and omitted. Existing projects also prefill checked entries when
-scanning, unless positional folders supply the selection. Backup settings still
-come from command-line options and your answers, not from existing unit files.
+scanning, unless positional folders supply the selection. Backup and ntfy
+settings still come from command-line options and your answers, not from
+existing unit files.
 
 Review the live file plan and explicitly confirm before anything is generated.
 It labels files as create, update, unchanged, or remove and displays unified
@@ -241,6 +248,23 @@ sudo python3 src/compose-systemd.py -t myapp \
   --backup-cmd '/opt/backup-all.sh' /opt/jellyfin /opt/nextcloud
 ```
 
+Send ntfy notifications when a project service fails to start:
+
+```bash
+sudo python3 src/compose-systemd.py -t myapp \
+  --ntfy-url https://ntfy.example/my-topic \
+  --ntfy-token-file /etc/ntfy/token \
+  /opt/jellyfin /opt/nextcloud
+```
+
+`--ntfy-url` is the full HTTP(S) publish URL, including its topic. The optional
+token file contains only the bearer token; keep it readable only by root
+(typically `chmod 600`). Omit `--ntfy-token-file` for an unauthenticated topic.
+Use HTTPS when sending a token over an untrusted network.
+The handler uses Python's standard library and sends a POST to ntfy when a
+project unit fails; notification delivery errors are recorded in that handler's
+systemd journal.
+
 Enable the project services without starting them now:
 
 ```bash
@@ -289,6 +313,8 @@ systemctl list-timers 'myapp-*'
 | `--unit-dir` | where to write units (default `/etc/systemd/system`) |
 | `--no-start` | enable project services without starting them now; timers still start |
 | `--dry-run` | print generated files and commands, change nothing |
+| `--ntfy-url` | ntfy HTTP(S) publish URL, including topic, for project startup failures |
+| `--ntfy-token-file` | optional file containing a raw bearer token; requires `--ntfy-url` |
 | `--backup-cmd` | absolute path (plus arguments) of a custom backup command |
 | `--backup-dir` | extra path for `RequiresMountsFor=` in the backup unit |
 | `--timer` | create, enable, and start a backup timer; systemd `OnCalendar` syntax; requires a backup |

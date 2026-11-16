@@ -36,6 +36,8 @@ def args(unit_dir: Path, projects: list[Path], *extra: str) -> list[str]:
         (["--backup-cmd", "/x", "--borg-repo", "/r"], "either --backup-cmd or --borg-repo"),
         (["--backup-cmd", "relative.sh"], "must be an absolute path"),
         (["--timer", "daily"], "--timer needs a backup"),
+        (["--ntfy-token-file", "/tmp/token"], "--ntfy-token-file requires --ntfy-url"),
+        (["--ntfy-url", "ntfy.example/topic"], "must be an http(s) publish URL"),
     ],
 )
 def test_argument_errors(cs: ModuleType, fake_run: FakeRunner, unit_dir: Path, projects: list[Path], extra: list[str], message: str) -> None:
@@ -99,10 +101,29 @@ def test_units_only(cs: ModuleType, fake_run: FakeRunner, unit_dir: Path, projec
     cs.main(args(unit_dir, projects))
     assert sorted(p.name for p in unit_dir.iterdir()) == ["myapp-jellyfin.service", "myapp-next-cloud.service", "myapp.target"]
     assert f"WorkingDirectory={projects[0]}" in (unit_dir / "myapp-jellyfin.service").read_text()
+    assert "OnFailure=" not in (unit_dir / "myapp-jellyfin.service").read_text()
     assert fake_run.calls == [
         ["/usr/bin/systemctl", "daemon-reload"],
         ["/usr/bin/systemctl", "enable", "myapp.target"],
         ["/usr/bin/systemctl", "enable", "--now", "myapp-jellyfin.service", "myapp-next-cloud.service"],
+    ]
+
+
+def test_ntfy_startup_notifications(cs: ModuleType, fake_run: FakeRunner, unit_dir: Path, projects: list[Path], tmp_path: Path) -> None:
+    token_file = tmp_path / "ntfy-token"
+    token_file.write_text("secret-token\n")
+    cs.main(args(unit_dir, projects, "--ntfy-url", "https://ntfy.example/my-topic", "--ntfy-token-file", str(token_file)))
+    service = (unit_dir / "myapp-jellyfin.service").read_text()
+    notifier = (unit_dir / "myapp-ntfy-notify@.service").read_text()
+    assert "OnFailure=myapp-ntfy-notify@%n.service" in service
+    assert "https://ntfy.example/my-topic" in notifier
+    assert str(token_file.resolve()) in notifier
+    assert "secret-token" not in notifier
+    assert sorted(path.name for path in unit_dir.iterdir()) == [
+        "myapp-jellyfin.service",
+        "myapp-next-cloud.service",
+        "myapp-ntfy-notify@.service",
+        "myapp.target",
     ]
 
 

@@ -52,7 +52,7 @@ def prompts(monkeypatch: pytest.MonkeyPatch, answers: list[object]) -> dict[str,
 
 
 def base_answers(project: Path, units: Path, mode: str = "No backup") -> list[object]:
-    return ["guided", str(units), "Enter project directories manually", str(project), "", mode]
+    return ["guided", str(units), "Enter project directories manually", str(project), "", "", mode]
 
 
 def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -81,6 +81,7 @@ def test_scanned_selection_generates_only_selected_projects(cs: ModuleType, fake
             "Scan a parent directory",
             str(parent),
             [str(service_b), str(service_c)],
+            "",
             "Borgmatic",
             "/repo",
             "",
@@ -171,6 +172,30 @@ def test_units_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_p
     assert "systemd target groups" in out
     assert "disables/removes only approved stale" in out
     assert "Backup: none" in out
+
+
+@pytest.mark.parametrize("with_token", [False, True])
+def test_ntfy_setup(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_token: bool) -> None:
+    project = make_project(tmp_path, "app")
+    units = tmp_path / "units"
+    units.mkdir()
+    url = "https://ntfy.example/my-topic"
+    token_file = tmp_path / "ntfy-token"
+    token_answer = str(token_file) if with_token else ""
+    seen = prompts(
+        monkeypatch,
+        ["guided", str(units), "Enter project directories manually", str(project), "", url, token_answer, "No backup", False, False, "Apply all changes", True],
+    )
+    cli = ["--interactive", "--ntfy-url", url]
+    if with_token:
+        cli.extend(["--ntfy-token-file", str(token_file)])
+    cs.main(cli)
+    assert seen["ntfy publish URL including topic (blank to disable):"]["default"] == url
+    assert seen["ntfy bearer token file (optional):"]["default"] == (str(token_file) if with_token else "")
+    assert "OnFailure=guided-ntfy-notify@%n.service" in (units / "guided-app.service").read_text()
+    notifier = (units / "guided-ntfy-notify@.service").read_text()
+    assert url in notifier
+    assert (str(token_file) in notifier) is with_token
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -363,6 +388,7 @@ def test_prompt_validation(cs: ModuleType, terminal: None, tmp_path: Path, monke
     validators: list[tuple[str, str]] = [
         ("Target name:", "bad name"),
         ("Project directory:", str(tmp_path / "missing")),
+        ("ntfy publish URL including topic (blank to disable):", "ntfy.example/topic"),
         ("Borg repository path or URL:", " "),
         ("Keep daily:", "-1"),
         ("Keep weekly:", "1.5"),
@@ -376,7 +402,7 @@ def test_prompt_validation(cs: ModuleType, terminal: None, tmp_path: Path, monke
 def test_real_terminal_prompts(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     project = make_project(tmp_path, "app")
     units = tmp_path / "units"
-    replies = iter(["\r", "\r", "\r", str(project) + "\r", "\r", "\r", "n", "y", "\r", "y"])
+    replies = iter(["\r", "\r", "\r", str(project) + "\r", "\r", "\r", "\r", "n", "y", "\r", "y"])
     with create_pipe_input() as pipe:
 
         def wrap(factory: Callable[..., questionary.Question]) -> Callable[..., questionary.Question]:
@@ -403,7 +429,7 @@ def test_real_terminal_checkbox(cs: ModuleType, fake_run: FakeRunner, terminal: 
     make_project(tmp_path, "serviceB", "compose.yml")
     make_project(tmp_path, "serviceC")
     units = tmp_path / "units"
-    replies = iter(["\r", "\r", "\r", "\r", " \x1b[B \r", "\r", "n", "y", "\r", "y"])
+    replies = iter(["\r", "\r", "\r", "\r", " \x1b[B \r", "\r", "\r", "n", "y", "\r", "y"])
     with create_pipe_input() as pipe:
 
         def wrap(factory: Callable[..., questionary.Question]) -> Callable[..., questionary.Question]:
@@ -446,7 +472,7 @@ def test_existing_projects_are_discovered(
     (units / "guided-foreign.service").write_text("# handwritten\nWorkingDirectory=/foreign\n")
     seen = prompts(
         monkeypatch,
-        ["guided", str(units), "Select existing projects", live_setup.folders, "No backup", False, True, "Apply all changes", True],
+        ["guided", str(units), "Select existing projects", live_setup.folders, "", "No backup", False, True, "Apply all changes", True],
     )
     cs.main(["-i", "-t", "guided", "--unit-dir", str(units)])
     assert seen["Choose project input:"]["default"] == "Select existing projects"
@@ -543,7 +569,7 @@ def test_edit_setup_rediscovers_projects(cs: ModuleType, fake_run: FakeRunner, l
     project = Path(live_setup.folders[0])
     prompts(
         monkeypatch,
-        ["Edit setup", "guided", str(units), "Select existing projects", [str(project)], "No backup", False, False, "Apply all changes", True],
+        ["Edit setup", "guided", str(units), "Select existing projects", [str(project)], "", "No backup", False, False, "Apply all changes", True],
     )
     cs.apply_interactive_setup(live_setup)
     assert "/usr/bin/docker" in (units / "guided-app.service").read_text()
