@@ -321,3 +321,63 @@ def test_help(cs: ModuleType, capsys: pytest.CaptureFixture[str]) -> None:
         cs.main(["--help"])
     assert exc.value.code == 0
     assert "Examples:" in capsys.readouterr().out
+
+
+# ------------------------------------------------- existing borgmatic service
+
+SHOW = (
+    "LoadState=loaded\nType=oneshot\nFragmentPath=/etc/systemd/system/borgmatic.service\nTriggeredBy=borgmatic.timer\n"
+    "ExecStart={ path=/usr/bin/borgmatic ; argv[]=/usr/bin/borgmatic --verbosity -1 --config /etc/borgmatic.d/mine.yaml ; ignore_errors=no ; }\n"
+)
+
+
+@pytest.fixture
+def borg_show(cs: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cs, "capture", lambda cmd, cwd=None: SHOW if "show" in cmd else "")
+
+
+def test_parse_borg_service(cs: ModuleType) -> None:
+    info = cs.BorgService("borgmatic.service", cs.parse_systemctl_show(SHOW))
+    assert (info.load_state, info.service_type, info.triggered_by) == ("loaded", "oneshot", ["borgmatic.timer"])
+    assert info.configs == ["/etc/borgmatic.d/mine.yaml"]
+
+
+def test_borg_service_wraps_existing_unit(cs: ModuleType, fake_run: FakeRunner, borg_show: None, unit_dir: Path, projects: list[Path], capsys: pytest.CaptureFixture[str]) -> None:
+    cs.main(args(unit_dir, projects, "--borg-service", "borgmatic.service", "--timer", "daily"))
+    backup = (unit_dir / "myapp-backup.service").read_text()
+    assert "ExecStart=/usr/bin/systemctl start --wait borgmatic.service" in backup
+    assert (unit_dir / "myapp-backup.timer").exists()
+    assert not list(unit_dir.glob("*.d"))
+    assert "borgmatic.timer also starts borgmatic.service" in capsys.readouterr().out
+
+
+def test_borg_service_patch_writes_and_prunes_dropin(cs: ModuleType, fake_run: FakeRunner, borg_show: None, unit_dir: Path, projects: list[Path]) -> None:
+    cs.main(args(unit_dir, projects, "--borg-service", "borgmatic.service", "--borg-service-patch"))
+    dropin = unit_dir / "borgmatic.service.d" / "myapp-compose.conf"
+    text = dropin.read_text()
+    assert "ExecStartPre=/usr/bin/systemctl stop myapp.target" in text
+    assert "ExecStopPost=/usr/bin/systemctl start myapp.target" in text
+    assert not (unit_dir / "myapp-backup.service").exists()
+    cs.main(args(unit_dir, projects, "--borg-service", "borgmatic"))
+    assert not dropin.exists()
+    assert (unit_dir / "myapp-backup.service").exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--borg-service", "x", "--borg-repo", "/r"], "cannot be combined"),
+        (["--borg-service-patch"], "requires --borg-service"),
+        (["--borg-service", "x", "--borg-service-patch", "--timer", "daily"], "do not combine"),
+    ],
+)
+def test_borg_service_validation(cs: ModuleType, fake_run: FakeRunner, unit_dir: Path, projects: list[Path], extra: list[str], message: str) -> None:
+    with pytest.raises(SystemExit, match=message):
+        cs.main(args(unit_dir, projects, *extra))
+
+
+def test_borg_service_must_be_loaded(cs: ModuleType, fake_run: FakeRunner, monkeypatch: pytest.MonkeyPatch, unit_dir: Path, projects: list[Path]) -> None:
+    monkeypatch.setattr(cs, "capture", lambda cmd, cwd=None: "LoadState=not-found\n")
+    with pytest.raises(SystemExit, match="not loaded"):
+        cs.main(args(unit_dir, projects, "--borg-service", "nope"))
+    assert not list(unit_dir.iterdir())

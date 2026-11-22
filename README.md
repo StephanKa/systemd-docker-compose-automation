@@ -241,6 +241,32 @@ sudo python3 src/compose-systemd.py -t myapp \
   /opt/jellyfin /opt/nextcloud
 ```
 
+Reuse a borgmatic service you already configured (no repository or config is
+created; not combinable with `--borg-repo`/`--backup-cmd`). The script parses
+`systemctl show` for the unit and warns if it is not loaded, if its own timer
+would back up while the projects run, or if its config does not mention a
+project folder. Two ways to integrate it:
+
+```bash
+# Recommended: myapp-backup.service stops the projects, runs
+# `systemctl start --wait borgmatic.service`, then restarts the projects.
+# Disable borgmatic.timer and schedule with --timer (single scheduler).
+sudo python3 src/compose-systemd.py -t myapp \
+  --borg-service borgmatic.service --timer '*-*-* 03:00:00' /opt/jellyfin /opt/nextcloud
+
+# Alternative: keep borgmatic.timer. A drop-in
+# borgmatic.service.d/myapp-compose.conf adds ExecStartPre/ExecStopPost to
+# stop/start the projects around every run; no backup unit is generated.
+sudo python3 src/compose-systemd.py -t myapp \
+  --borg-service borgmatic.service --borg-service-patch /opt/jellyfin /opt/nextcloud
+```
+
+The wrapper is preferred: your service stays untouched, and manual runs
+through `myapp-backup.service` and scheduled runs behave identically. The
+drop-in is removed again on the next run without `--borg-service-patch`.
+`--borg-service` is also available in the guided setup ("Existing borgmatic
+service").
+
 Custom backup command instead of borgmatic (not combinable with `--borg-repo`):
 
 ```bash
@@ -318,6 +344,8 @@ systemctl list-timers 'myapp-*'
 | `--backup-cmd` | absolute path (plus arguments) of a custom backup command |
 | `--backup-dir` | extra path for `RequiresMountsFor=` in the backup unit |
 | `--timer` | create, enable, and start a backup timer; systemd `OnCalendar` syntax; requires a backup |
+| `--borg-service` | use an existing borgmatic service unit instead of generating a config |
+| `--borg-service-patch` | with `--borg-service`: write a drop-in stopping/starting the projects around its runs instead of a backup unit |
 | `--borg-repo` | borg repository path or URL, repeatable; enables borgmatic |
 | `--borg-config` | config file (default `/etc/borgmatic.d/<target>.yaml`) |
 | `--borg-passphrase-file` | passphrase file (default `/etc/borgmatic/<target>.passphrase`) |

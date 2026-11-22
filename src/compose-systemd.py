@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import difflib
 import json
 import os
@@ -278,6 +279,146 @@ def prune(unit_dir: Path, target: str, keep: set[str], systemctl: str, dry: bool
                     path.unlink()
 
 
+# ------------------------------------------- existing borgmatic service
+
+
+class BorgService:
+    """Facts about an already configured borgmatic unit, parsed from `systemctl show`."""
+
+    def __init__(self, unit: str, props: dict[str, str]) -> None:
+        self.unit = unit
+        self.load_state = props.get("LoadState", "")
+        self.service_type = props.get("Type", "")
+        self.fragment = props.get("FragmentPath", "")
+        self.triggered_by = props.get("TriggeredBy", "").split()
+        self.argv = self._argv(props.get("ExecStart", ""))
+        self.configs = self._configs(self.argv)
+
+    @staticmethod
+    def _argv(exec_start: str) -> list[str]:
+        match = re.search(r"argv\[\]=(.*?) ;", exec_start)
+        return match.group(1).split() if match else []
+
+    @staticmethod
+    def _configs(argv: Sequence[str]) -> list[str]:
+        found: list[str] = []
+        for i, arg in enumerate(argv):
+            if arg in ("-c", "--config") and i + 1 < len(argv):
+                found.extend(argv[i + 1].split(","))
+            elif arg.startswith("--config="):
+                found.extend(arg.partition("=")[2].split(","))
+        return found
+
+
+BORG_SERVICE_PROPS = "LoadState,Type,FragmentPath,TriggeredBy,ExecStart"
+
+
+def normalize_service_name(name: str) -> str:
+    unit = name if name.endswith(".service") else f"{name}.service"
+    if not re.fullmatch(r"[A-Za-z0-9:_.@-]+\.service", unit):
+        sys.exit(f"invalid borgmatic service name: {name}")
+    return unit
+
+
+def parse_systemctl_show(output: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            props[key] = value
+    return props
+
+
+def inspect_borg_service(unit: str, systemctl: str) -> BorgService | None:
+    out = capture([systemctl, "show", unit, f"--property={BORG_SERVICE_PROPS}"])
+    return BorgService(unit, parse_systemctl_show(out)) if out is not None else None
+
+
+def borg_dropin_path(unit_dir: Path, unit: str, target: str) -> Path:
+    return unit_dir / f"{unit}.d" / f"{target}-compose.conf"
+
+
+def borg_dropin(target: str, systemctl: str) -> str:
+    return f"""{header(target)}[Service]
+ExecStartPre={systemctl} stop {target}.target
+# Runs after success AND after failure of ExecStartPre/ExecStart
+ExecStopPost={systemctl} start {target}.target
+"""
+
+
+def borg_service_findings(info: BorgService | None, projects: Sequence[Path], patch: bool) -> tuple[list[str], list[str]]:
+    """Return (errors, notes) for using an existing borgmatic service."""
+    if info is None:
+        return [], ["could not inspect the borgmatic service with systemctl; assuming it exists"]
+    if info.load_state != "loaded":
+        return [f"{info.unit} is not loaded by systemd (LoadState={info.load_state or 'unknown'}); check the name or install the unit"], []
+    notes: list[str] = []
+    if info.service_type and info.service_type != "oneshot":
+        notes.append(f"{info.unit} has Type={info.service_type}, not oneshot; the backup is only complete when the unit has exited")
+    timers = ", ".join(info.triggered_by)
+    if patch:
+        if timers:
+            notes.append(f"{info.unit} keeps running on its own schedule ({timers}); the drop-in stops and restarts the projects around every run")
+        else:
+            notes.append(f"{info.unit} has no timer; start it manually or add a timer, the drop-in only wraps runs")
+    elif timers:
+        notes.append(
+            f"{timers} also starts {info.unit} and would back up while the projects are running; "
+            f"disable it (systemctl disable --now {timers}) and use --timer here, or use --borg-service-patch"
+        )
+    candidates = [Path(c) for c in info.configs] or [Path("/etc/borgmatic/config.yaml"), *sorted(Path("/etc/borgmatic.d").glob("*.y*ml"))]
+    texts: list[str] = []
+    for config in candidates:
+        try:
+            texts.append(config.read_text())
+        except OSError:
+            continue
+    if texts:
+        for folder in projects:
+            if not any(str(folder) in text for text in texts):
+                notes.append(f"{folder} does not appear in the borgmatic configuration; add it to source_directories")
+    else:
+        notes.append("borgmatic configuration not readable; make sure it backs up the project folders and named volumes")
+    return [], notes
+
+
+def prune_dropins(unit_dir: Path, target: str, keep: set[Path], dry: bool) -> None:
+    """Remove stale borgmatic drop-ins generated earlier for this target."""
+    for path in sorted(stale_dropins(unit_dir, target) - keep):
+        print(f"removing stale drop-in {path}")
+        if not dry:
+            remove_dropin(path)
+
+
+def stale_dropins(unit_dir: Path, target: str) -> set[Path]:
+    found: set[Path] = set()
+    for path in unit_dir.glob(f"*.service.d/{target}-compose.conf"):
+        try:
+            first = path.read_text().splitlines()
+        except OSError:
+            continue
+        if first and first[0].startswith(MARKER) and f"(target: {target})" in first[0]:
+            found.add(path)
+    return found
+
+
+def remove_dropin(path: Path) -> None:
+    path.unlink()
+    with contextlib.suppress(OSError):
+        path.parent.rmdir()
+
+
+def prepare_borg_service(args: argparse.Namespace, projects: Sequence[Path], systemctl: str) -> str:
+    """Inspect the configured service, print findings and exit on errors; return the unit name."""
+    unit = normalize_service_name(args.borg_service)
+    errors, notes = borg_service_findings(inspect_borg_service(unit, systemctl), projects, args.borg_service_patch)
+    for note in notes:
+        print(f"note: {note}")
+    if errors:
+        sys.exit("\n".join(errors) + "; no changes made.")
+    return unit
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Generate systemd units and a borgmatic config for docker compose projects.",
@@ -300,6 +441,20 @@ def build_parser() -> argparse.ArgumentParser:
     bk.add_argument("--backup-cmd", help="absolute path (plus arguments) of a custom backup command; alternative to --borg-repo")
     bk.add_argument("--backup-dir", help="extra path for RequiresMountsFor= in the backup unit")
     bk.add_argument("--timer", metavar="ONCALENDAR", help="also create a backup timer, e.g. '*-*-* 03:00:00'")
+
+    bs = ap.add_argument_group("existing borgmatic service (alternative to --borg-repo)")
+    bs.add_argument(
+        "--borg-service",
+        metavar="UNIT",
+        help="use an already configured borgmatic service (e.g. borgmatic.service); no config or repository is created. "
+        "The backup unit stops the projects, runs 'systemctl start --wait UNIT' and restarts the projects",
+    )
+    bs.add_argument(
+        "--borg-service-patch",
+        action="store_true",
+        help="instead of a backup unit, write a drop-in for the service that stops/starts the projects around each of its runs "
+        "(scheduling stays with the service's own timer; --timer is not allowed)",
+    )
 
     bm = ap.add_argument_group("borgmatic (enabled by --borg-repo)")
     bm.add_argument("--borg-repo", action="append", default=[], metavar="REPO", help="borg repository path/URL, may be given several times")
@@ -423,11 +578,14 @@ def interactive_setup(args: argparse.Namespace) -> None:
     print("\nBackups stop all projects, run the backup, then restart the projects even if the backup fails.")
     mode = questionary.select(
         "Backup mode:",
-        choices=["No backup", "Borgmatic", "Custom command"],
-        default="Borgmatic" if args.borg_repo else "Custom command" if args.backup_cmd else "No backup",
+        choices=["No backup", "Borgmatic", "Existing borgmatic service", "Custom command"],
+        default="Borgmatic" if args.borg_repo else "Existing borgmatic service" if args.borg_service else "Custom command" if args.backup_cmd else "No backup",
     ).unsafe_ask()
-    if mode not in ("No backup", "Borgmatic", "Custom command"):
+    if mode not in ("No backup", "Borgmatic", "Existing borgmatic service", "Custom command"):
         sys.exit("Setup cancelled; no changes made.")
+    if mode != "Existing borgmatic service":
+        args.borg_service = None
+        args.borg_service_patch = False
     if mode == "Borgmatic":
         args.backup_cmd = None
         print("Borgmatic backs up project folders and existing named Docker volumes to local paths or SSH repository URLs.")
@@ -442,6 +600,25 @@ def interactive_setup(args: argparse.Namespace) -> None:
             attr = f"keep_{period}"
             value = text(f"Keep {period}:", str(getattr(args, attr)), lambda v: (v.strip().isascii() and v.strip().isdigit()) or "Enter a non-negative integer.")
             setattr(args, attr, int(value))
+    elif mode == "Existing borgmatic service":
+        args.borg_repo = []
+        args.backup_cmd = None
+        print("Uses a borgmatic service you already configured; no repository or borgmatic config is created. Its config must cover the project folders and volumes.")
+        args.borg_service = normalize_service_name(
+            text("Borgmatic service unit:", args.borg_service or "borgmatic.service", lambda v: bool(re.fullmatch(r"[A-Za-z0-9:_.@-]+", v.strip())) or "Enter a unit name.")
+        )
+        wrap = "Backup unit runs the service (recommended; schedule it with a timer here)"
+        patch = "Drop-in on the service (it keeps its own timer)"
+        how = questionary.select("How should the projects be stopped around the backup?", choices=[wrap, patch], default=patch if args.borg_service_patch else wrap).unsafe_ask()
+        if how not in (wrap, patch):
+            sys.exit("Setup cancelled; no changes made.")
+        args.borg_service_patch = how == patch
+        systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+        errors, notes = borg_service_findings(inspect_borg_service(args.borg_service, systemctl), [Path(f).expanduser().resolve() for f in args.folders], args.borg_service_patch)
+        for message in [*(f"error: {e}" for e in errors), *(f"note: {n}" for n in notes)]:
+            print(message)
+        if errors:
+            sys.exit("Setup cancelled; no changes made.")
     elif mode == "Custom command":
         args.borg_repo = []
         args.backup_cmd = text(
@@ -455,7 +632,10 @@ def interactive_setup(args: argparse.Namespace) -> None:
         args.timer = None
         args.backup_dir = None
 
-    if mode != "No backup":
+    if args.borg_service_patch:
+        args.timer = None
+        args.backup_dir = None
+    elif mode != "No backup":
         print("An extra mount path makes systemd wait for that filesystem. Leave it blank if not needed.")
         args.backup_dir = text("Extra backup mount path:", args.backup_dir or "") or None
         print("A timer schedules backups using systemd OnCalendar syntax, e.g. daily or *-*-* 03:00:00. Blank means manual backups only.")
@@ -471,7 +651,9 @@ def confirm_interactive_setup(args: argparse.Namespace) -> None:
     print("\nSetup summary:")
     print(f"Operation: {'update' if args.update else 'generate'}")
     print(f"Target: {args.target}.target\nProjects: {', '.join(args.folders)}\nUnit directory: {args.unit_dir}")
-    print(f"Backup: {args.backup_cmd or ', '.join(args.borg_repo) or 'none'}\nSchedule: {args.timer or 'manual / none'}")
+    service = f"existing service {args.borg_service} ({'drop-in' if args.borg_service_patch else 'wrapped by backup unit'})" if args.borg_service else None
+    schedule = args.timer or ("the service's own timer" if args.borg_service_patch else "manual / none")
+    print(f"Backup: {args.backup_cmd or ', '.join(args.borg_repo) or service or 'none'}\nSchedule: {schedule}")
     print(f"ntfy startup notifications: {args.ntfy_url or 'disabled'}")
     if args.ntfy_token_file:
         print(f"ntfy bearer token file: {args.ntfy_token_file}")
@@ -525,7 +707,7 @@ def interactive_plan(args: argparse.Namespace) -> tuple[dict[Path, str], dict[Pa
         names[name] = folder
     if not names:
         sys.exit("Select at least one Compose project; no changes made.")
-    if "backup" in names and (args.backup_cmd or args.borg_repo):
+    if "backup" in names and (args.backup_cmd or args.borg_repo or (args.borg_service and not args.borg_service_patch)):
         sys.exit("Project name 'backup' conflicts with the backup service; choose another project directory name; no changes made.")
     proposed = {unit_dir / f"{target}.target": target_unit(target)}
     proposed.update({unit_dir / f"{target}-{name}.service": project_unit(target, name, folder, docker, bool(args.ntfy_url)) for name, folder in names.items()})
@@ -562,11 +744,19 @@ def interactive_plan(args: argparse.Namespace) -> tuple[dict[Path, str], dict[Pa
             print(f"note: passphrase file {passfile} does not exist yet (create it with mode 600)")
         elif pf.stat().st_mode & 0o077:
             print(f"warning: {passfile} is readable by others, run: chmod 600 {passfile}")
+    if args.borg_service:
+        unit = prepare_borg_service(args, list(names.values()), systemctl)
+        if args.borg_service_patch:
+            proposed[borg_dropin_path(unit_dir, unit, target)] = borg_dropin(target, systemctl)
+        else:
+            backup_cmd = f"{systemctl} start --wait {unit}"
     if backup_cmd:
         proposed[unit_dir / f"{target}-backup.service"] = backup_unit(target, backup_cmd, mounts, systemctl)
         if args.timer:
             proposed[unit_dir / f"{target}-backup.timer"] = timer_unit(target, args.timer)
     existing = interactive_units(unit_dir, target)
+    old_dropins = stale_dropins(unit_dir, target)
+    existing.update({path: path.read_text() for path in old_dropins})
     stale = set(existing) - set(proposed)
     snapshot: dict[Path, str | None] = dict(existing)
     try:
@@ -664,7 +854,7 @@ def apply_interactive_setup(args: argparse.Namespace) -> None:
         if args.dry_run:
             print(f"\n--- {path} ---\n{content}", end="")
         else:
-            if path == config_path:
+            if path == config_path or path.suffix == ".conf":
                 path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
             if path == config_path:
@@ -672,6 +862,11 @@ def apply_interactive_setup(args: argparse.Namespace) -> None:
             print(f"wrote {path}")
     systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
     for path in sorted(removals):
+        if path.suffix == ".conf":
+            print(f"removing stale drop-in {path}")
+            if not args.dry_run:
+                remove_dropin(path)
+            continue
         run([systemctl, "disable", "--now", path.name], args.dry_run)
         if not args.dry_run:
             path.unlink()
@@ -687,6 +882,8 @@ def apply_interactive_setup(args: argparse.Namespace) -> None:
         run([systemctl, "enable", "--now", f"{args.target}-backup.timer"], args.dry_run)
     if unit_dir / f"{args.target}-backup.service" in available:
         print(f"\nManual backup: sudo systemctl start {args.target}-backup.service")
+    elif args.borg_service_patch:
+        print(f"\nManual backup: sudo systemctl start {args.borg_service} (stops and restarts the projects via the drop-in)")
     if config_path in writes:
         print(f"First time only: sudo borgmatic --config {config_path} repo-create --encryption repokey-blake2")
 
@@ -741,12 +938,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.target):
         sys.exit("target may only contain letters, digits, '_' and '-'")
     target = args.target
+    if args.borg_service_patch and not args.borg_service:
+        sys.exit("--borg-service-patch requires --borg-service")
+    if args.borg_service and (args.backup_cmd or args.borg_repo):
+        sys.exit("--borg-service cannot be combined with --backup-cmd or --borg-repo")
+    if args.borg_service_patch and (args.timer or args.backup_dir):
+        sys.exit("--borg-service-patch uses the service's own timer and mounts; do not combine it with --timer or --backup-dir")
     if args.backup_cmd and args.borg_repo:
         sys.exit("use either --backup-cmd or --borg-repo, not both")
     if args.backup_cmd and not args.backup_cmd.startswith("/"):
         sys.exit("--backup-cmd must be an absolute path")
-    if args.timer and not (args.backup_cmd or args.borg_repo):
-        sys.exit("--timer needs a backup (--borg-repo or --backup-cmd)")
+    if args.timer and not (args.backup_cmd or args.borg_repo or args.borg_service):
+        sys.exit("--timer needs a backup (--borg-repo, --borg-service or --backup-cmd)")
     if args.ntfy_url and not valid_ntfy_url(args.ntfy_url):
         sys.exit("--ntfy-url must be an http(s) publish URL including a topic path")
     if args.ntfy_token_file and not args.ntfy_url:
@@ -780,6 +983,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         borg_cfg_path = Path(args.borg_config or f"/etc/borgmatic.d/{target}.yaml")
         if borg_cfg_path.exists() and not is_generated(borg_cfg_path):
             errors.append(f"{borg_cfg_path} exists and was not generated by this script; remove it or choose another --borg-config")
+    if args.borg_service and not args.interactive:
+        if not args.borg_service_patch and "backup" in names:
+            errors.append("project name 'backup' conflicts with the backup service; choose another project directory name")
+        if not errors:
+            args.borg_service = prepare_borg_service(args, list(names.values()), shutil.which("systemctl") or "/usr/bin/systemctl")
+        if args.borg_service_patch:
+            dropin = borg_dropin_path(Path(args.unit_dir), normalize_service_name(args.borg_service), target)
+            if dropin.exists() and not is_generated(dropin):
+                errors.append(f"{dropin} exists and was not generated by this script; remove it first")
     if errors:
         sys.exit("\n".join(errors))
 
@@ -845,16 +1057,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         elif pf.stat().st_mode & 0o077:
             print(f"warning: {passfile} is readable by others, run: chmod 600 {passfile}")
 
+    if args.borg_service and not args.borg_service_patch:
+        backup_cmd = f"{systemctl} start --wait {args.borg_service}"
+
     # Build units
     units = {f"{target}.target": target_unit(target)}
     for name, folder in names.items():
         units[f"{target}-{name}.service"] = project_unit(target, name, folder, docker, bool(args.ntfy_url))
     if args.ntfy_url:
         units[f"{target}-ntfy-notify@.service"] = ntfy_unit(target, args.ntfy_url, args.ntfy_token_file, python)
+    if args.borg_service_patch:
+        units[str(borg_dropin_path(Path("."), args.borg_service, target))] = borg_dropin(target, systemctl)
     if backup_cmd:
         units[f"{target}-backup.service"] = backup_unit(target, backup_cmd, mounts, systemctl)
         if args.timer:
             units[f"{target}-backup.timer"] = timer_unit(target, args.timer)
+    elif args.borg_service_patch:
+        pass
     else:
         print("note: no backup configured (--borg-repo / --backup-cmd), no backup unit generated")
 
@@ -863,10 +1082,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         if args.dry_run:
             print(f"\n--- {unit_dir / fname} ---\n{content}", end="")
         else:
+            (unit_dir / fname).parent.mkdir(parents=True, exist_ok=True)
             (unit_dir / fname).write_text(content)
             print(f"wrote {unit_dir / fname}")
 
     prune(unit_dir, target, set(units), systemctl, args.dry_run)
+    prune_dropins(unit_dir, target, {unit_dir / name for name in units if name.endswith(".conf")}, args.dry_run)
 
     # Reload + enable
     run([systemctl, "daemon-reload"], args.dry_run)
@@ -879,6 +1100,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if backup_cmd:
         print(f"\nManual backup: sudo systemctl start {target}-backup.service")
+    elif args.borg_service_patch:
+        print(f"\nManual backup: sudo systemctl start {args.borg_service} (stops and restarts the projects via the drop-in)")
     if borg_cfg_path:
         print(f"First time only: sudo borgmatic --config {borg_cfg_path} repo-create --encryption repokey-blake2")
 

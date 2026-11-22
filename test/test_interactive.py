@@ -731,3 +731,18 @@ def test_diff_handles_missing_trailing_newline(
         cs.apply_interactive_setup(live_setup)
     assert "-old content\n\\ No newline at end of file\n+" in capsys.readouterr().out
     assert fake_run.calls == []
+
+
+def test_existing_borgmatic_service_dropin(cs: ModuleType, fake_run: FakeRunner, terminal: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = make_project(tmp_path / "opt", "app")
+    units = tmp_path / "units"
+    units.mkdir()
+    monkeypatch.setattr(cs, "capture", lambda cmd, cwd=None: "LoadState=loaded\nType=oneshot\n")
+    patch = "Drop-in on the service (it keeps its own timer)"
+    prompts(
+        monkeypatch,
+        [*base_answers(project, units, "Existing borgmatic service"), "borgmatic", patch, True, False, "Apply all changes", True],
+    )
+    cs.main(["-i"])
+    assert "ExecStopPost=/usr/bin/systemctl start guided.target" in (units / "borgmatic.service.d" / "guided-compose.conf").read_text()
+    assert not (units / "guided-backup.service").exists()
