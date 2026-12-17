@@ -1,5 +1,7 @@
 # systemd-docker-compose-automation
 
+[![Checks](https://github.com/StephanKa/systemd-docker-compose-automation/actions/workflows/checks.yml/badge.svg)](https://github.com/StephanKa/systemd-docker-compose-automation/actions/workflows/checks.yml)
+
 `src/compose-systemd.py` turns a list of Docker Compose project folders into
 systemd units and (optionally) a borgmatic config, so that:
 
