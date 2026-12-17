@@ -95,15 +95,16 @@ def test_ntfy_unit(cs: ModuleType) -> None:
     assert ' %i ""' in unauthenticated
 
 
-def test_ntfy_script_posts_failure_with_bearer_token(cs: ModuleType, tmp_path: Path) -> None:
+@pytest.mark.parametrize(("with_token", "status"), [(True, 200), (False, 200), (True, 503)])
+def test_ntfy_script_posts_failure(cs: ModuleType, tmp_path: Path, with_token: bool, status: int) -> None:
     token_file = tmp_path / "token"
     token_file.write_text("test-token\n")
-    requests: list[tuple[str, str, str, bytes]] = []
+    requests: list[tuple[str, str | None, str, bytes]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             requests.append((self.path, self.headers["Authorization"], self.headers["Title"], self.rfile.read(int(self.headers["Content-Length"]))))
-            self.send_response(200)
+            self.send_response(status)
             self.end_headers()
 
         def log_message(self, _format: str, *_args: object) -> None:
@@ -120,7 +121,7 @@ def test_ntfy_script_posts_failure_with_bearer_token(cs: ModuleType, tmp_path: P
                 cs.NTFY_SCRIPT,
                 f"http://127.0.0.1:{server.server_port}/topic",
                 "myapp-jellyfin.service",
-                str(token_file),
+                str(token_file) if with_token else "",
             ],
             check=False,
             capture_output=True,
@@ -132,14 +133,30 @@ def test_ntfy_script_posts_failure_with_bearer_token(cs: ModuleType, tmp_path: P
         thread.join()
         server.server_close()
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == (0 if status == 200 else 1), result.stderr
+    if status != 200:
+        assert "ntfy notification failed:" in result.stderr
     assert len(requests) == 1
     assert requests[0] == (
         "/topic",
-        "Bearer test-token",
+        "Bearer test-token" if with_token else None,
         "Compose startup failed: myapp-jellyfin.service",
         b"systemd failed to start myapp-jellyfin.service. Check: journalctl -u myapp-jellyfin.service",
     )
+
+
+def test_ntfy_script_rejects_empty_token(cs: ModuleType, tmp_path: Path) -> None:
+    token_file = tmp_path / "token"
+    token_file.write_text(" \n")
+    result = subprocess.run(
+        [sys.executable, "-c", cs.NTFY_SCRIPT, "http://127.0.0.1:1/topic", "app.service", str(token_file)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "ntfy bearer token file is empty" in result.stderr
 
 
 @pytest.mark.parametrize(

@@ -582,6 +582,7 @@ dependency group `dev`, including Questionary for wizard tests):
 | `src/compose-systemd.py` | the script |
 | `test/` | pytest tests (docker and systemctl calls are faked) |
 | `scripts/check.sh` | runs ruff, black (check), mypy (strict) and pytest |
+| `.github/workflows/checks.yml` | runs those checks on pushes and pull requests |
 
 ```bash
 scripts/check.sh          # check only
@@ -590,6 +591,9 @@ uv run pytest -v          # tests only
 ```
 
 ruff and black use a line length of 180 characters.
+CI runs the tests on Linux with Python 3.11 through 3.15. The CLI integration
+tests run the script as a subprocess with isolated Docker and systemctl stubs;
+they do not start containers or modify the host's systemd configuration.
 
 ## Troubleshooting
 

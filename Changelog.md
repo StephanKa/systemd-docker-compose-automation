@@ -4,6 +4,11 @@ Notable changes to this project are documented here.
 
 ## Unreleased
 
+- Add GitHub Actions checks for linting, formatting, types, and tests on
+  Python 3.11 through 3.15.
+- Add CLI subprocess and ntfy notification failure tests.
+- Fix guided setup dependency compatibility on Python 3.8.
+
 ## 2026-11-22
 
 - Support using an existing borgmatic service as the backup command.
